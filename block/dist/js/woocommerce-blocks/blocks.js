@@ -488,7 +488,7 @@ if (isCheckout || hasOrder) {
                 type: 'POST',
                 data: {
                     action: 'payplus_check_order_redirect',
-                    _ajax_nonce: payPlusGateWay.frontNonce || window.payplus_script?.frontNonce,
+                    _ajax_nonce: result.front_nonce || payPlusGateWay.frontNonce || window.payplus_script?.frontNonce,
                     order_id: result.order_id,
                     order_key: orderKey
                 },
@@ -611,7 +611,7 @@ if (isCheckout || hasOrder) {
             );
 
             const observer = new MutationObserver((mutationsList, observer) => {
-                const activePaymentMethod = payment.getActivePaymentMethod();
+                const activePaymentMethod = payment.getActivePaymentMethod() || "";
                 
                 if (
                     activePaymentMethod.search(
@@ -924,9 +924,11 @@ if (isCheckout || hasOrder) {
                                 if (paymentDetails.payplus_iframe_async) {
                                     // Async mode: Store API returned instantly (no PayPlus HTTP call yet).
                                     // Show the iframe container immediately, then fetch the link via AJAX.
+                                    var activeFrontNonce = paymentDetails.front_nonce || payplus_script.frontNonce || payPlusGateWay.frontNonce;
                                     startOrderStatusPoll({
                                         order_id: paymentDetails.order_id,
-                                        order_received_url: paymentDetails.order_received_url
+                                        order_received_url: paymentDetails.order_received_url,
+                                        front_nonce: activeFrontNonce
                                     });
                                     // Show overlay/container right away with a blank src.
                                     startIframe('about:blank', overlay, loader);
@@ -936,7 +938,7 @@ if (isCheckout || hasOrder) {
                                         url: payplus_script.ajax_url,
                                         data: {
                                             action: 'payplus_get_iframe_link',
-                                            _ajax_nonce: payplus_script.frontNonce,
+                                            _ajax_nonce: activeFrontNonce,
                                             order_id: paymentDetails.order_id,
                                             order_key: paymentDetails.order_key,
                                         },
@@ -970,7 +972,8 @@ if (isCheckout || hasOrder) {
                                     if (paymentDetails.order_id && paymentDetails.order_received_url) {
                                         startOrderStatusPoll({
                                             order_id: paymentDetails.order_id,
-                                            order_received_url: paymentDetails.order_received_url
+                                            order_received_url: paymentDetails.order_received_url,
+                                            front_nonce: paymentDetails.front_nonce || payPlusGateWay.frontNonce || window.payplus_script?.frontNonce
                                         });
                                     }
                                 } else {

@@ -1608,7 +1608,7 @@ class WC_PayPlus
         }
 
         $order = wc_get_order($order_id);
-        if (!$order || $order->get_order_key() !== $order_key) {
+        if (!$order || !hash_equals((string) $order->get_order_key(), (string) $order_key)) {
             wp_send_json_error(['status' => 'invalid']);
         }
 
@@ -1658,7 +1658,7 @@ class WC_PayPlus
         }
 
         $order = wc_get_order($order_id);
-        if (!$order || $order->get_order_key() !== $order_key) {
+        if (!$order || !hash_equals((string) $order->get_order_key(), (string) $order_key)) {
             wp_send_json_error(['message' => 'Order not found']);
         }
 

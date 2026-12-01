@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.3.7]  - 12-01-2026 - (Lights)
+
+- Fix       - Invoice+ (Manual mode): prevented a PHP 8+ fatal `TypeError` when opening an order or subscription in wp-admin with an empty manual document list.
+- Fix       - Blocks checkout (iFrame on the same page / Popup iFrame): refreshed the frontend nonce in the Store API checkout response so newly registered customers who are logged in during checkout no longer get a 403 error loading the payment iframe, and guarded against undefined active payment method checks.
+
 ## [8.3.6]  - 11-26-2026 - (Neon)
 
 - Feature   - Split-payment refunds (related transactions): on orders paid with multiple PayPlus payment methods (e.g. Multipass / bit + credit card), WooCommerce's Refund panel now lets the admin choose which payment(s) and amount(s) to refund individually via PayPlus, tracks each payment's remaining refundable balance, and passes the refunded payment method(s) to automatic Invoice+ refund documents.

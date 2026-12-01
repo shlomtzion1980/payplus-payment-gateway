@@ -688,8 +688,9 @@ class WC_Gateway_Payplus_Payment_Block extends AbstractPaymentMethodType
             $payment_details['order_id']            = $this->orderId;
             $payment_details['order_key']           = $order->get_order_key();
             // REMOVED secret_key - SECURITY FIX: never publish the shared HMAC secret to the frontend
-            $payment_details['order_received_url']  = $order->get_checkout_order_received_url();
+            $payment_details['order_received_url']   = $order->get_checkout_order_received_url();
             $payment_details['payplus_iframe_async'] = true;
+            $payment_details['front_nonce']          = wp_create_nonce('frontNonce');
 
             $result->set_payment_details($payment_details);
             $result->set_status('pending');

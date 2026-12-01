@@ -1571,10 +1571,12 @@ class WC_PayPlus_Admin_Payments extends WC_PayPlus_Gateway
         $payments = count($this->invoice_api->payplus_get_payments($orderId)) ? $this->invoice_api->payplus_get_payments($orderId) : WC_PayPlus_Meta_Data::get_meta($orderId, 'payplus_response');
         $checkInvoiceSend = WC_PayPlus_Meta_Data::get_meta($orderId, 'payplus_check_invoice_send', true);
         if ($invoiceManualList) {
-            $invoiceManualList = explode(",", $invoiceManualList);
+            $invoiceManualList = is_array($invoiceManualList) ? $invoiceManualList : explode(",", $invoiceManualList);
             if (count($invoiceManualList) == 1 && $invoiceManualList[0] == "") {
                 $invoiceManualList = array();
             }
+        } else {
+            $invoiceManualList = array();
         }
 
         function payplus_is_json($string)
@@ -1601,7 +1603,7 @@ class WC_PayPlus_Admin_Payments extends WC_PayPlus_Gateway
                     </option>
                     <?php foreach ($selectInvoice as $key => $value) :
                         $flag = true;
-                        if (count($invoiceManualList)) {
+                        if (is_array($invoiceManualList) && count($invoiceManualList)) {
                             if (!in_array($key, $invoiceManualList)) {
                                 $flag = false;
                             }
