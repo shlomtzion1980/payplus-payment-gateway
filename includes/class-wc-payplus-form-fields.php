@@ -285,7 +285,6 @@ class WC_PayPlus_Form_Fields
             );
         }
 
-        add_action('admin_enqueue_scripts', [__CLASS__, 'enqueue_woocommerce_submenu_assets']);
         add_filter('parent_file', [__CLASS__, 'filter_admin_parent_file']);
         add_filter('submenu_file', [__CLASS__, 'filter_admin_submenu_file']);
     }
