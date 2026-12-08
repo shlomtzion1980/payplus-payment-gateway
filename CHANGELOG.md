@@ -2,10 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
-## [8.3.7]  - 12-01-2026 - (Lights)
+## [8.3.7]  - 12-08-2026 - (Lights)
 
-- Fix       - Invoice+ (Manual mode): prevented a PHP 8+ fatal `TypeError` when opening an order or subscription in wp-admin with an empty manual document list.
+- Fix       - Invoice+ (Manual mode): prevented a PHP 8+ fatal `TypeError` when opening an order or subscription in wp-admin with an empty manual document list or non-array payment lookup result.
 - Fix       - Blocks checkout (iFrame on the same page / Popup iFrame): refreshed the frontend nonce in the Store API checkout response so newly registered customers who are logged in during checkout no longer get a 403 error loading the payment iframe, and guarded against undefined active payment method checks.
+- Fix       - Hosted Fields (Embedded): prevented duplicate stacked "Page Expired" popups when the checkout tab is left idle and switched the OK button to `window.location.reload()` so it always reloads reliably.
 
 ## [8.3.6]  - 11-26-2026 - (Neon)
 

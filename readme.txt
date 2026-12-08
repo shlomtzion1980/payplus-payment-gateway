@@ -4,7 +4,7 @@ Tags: Woocommerce Payment Gateway, Credit Cards, Charges and Refunds, Subscripti
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 8.3.6
+Stable tag: 8.3.7
 PlugIn URL: https://www.payplus.co.il/wordpress
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -86,10 +86,11 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 
 == Changelog ==
 
-== 8.3.7  - 01-12-2026 =
+== 8.3.7  - 08-12-2026 =
 
-- Fix       - Invoice+ (Manual mode): prevented a PHP 8+ fatal error when opening an order or subscription in wp-admin with an empty manual document list.
+- Fix       - Invoice+ (Manual mode): prevented a PHP 8+ fatal error when opening an order or subscription in wp-admin with an empty manual document list or empty payment lookup.
 - Fix       - Blocks checkout (same-page and popup iFrame): refreshed the frontend nonce after checkout so newly registered customers logged in during checkout can load the payment iframe without a 403 error.
+- Fix       - Hosted Fields (Embedded): fixed the "Page Expired" popup so the OK button reloads reliably even if the checkout page is left open for a long time.
 
 == 8.3.6  - 26-11-2026 =
 

@@ -1568,7 +1568,8 @@ class WC_PayPlus_Admin_Payments extends WC_PayPlus_Gateway
         $currentStatus = $this->payPlusInvoice->payplus_get_invoice_type_document();
         $chackStatus = array('inv_receipt', 'inv_tax_receipt');
         $chackAllPayment = in_array($currentStatus, $chackStatus) ? "block" : 'none';
-        $payments = count($this->invoice_api->payplus_get_payments($orderId)) ? $this->invoice_api->payplus_get_payments($orderId) : WC_PayPlus_Meta_Data::get_meta($orderId, 'payplus_response');
+        $db_payments = $this->invoice_api->payplus_get_payments($orderId);
+        $payments = (is_array($db_payments) && count($db_payments)) ? $db_payments : WC_PayPlus_Meta_Data::get_meta($orderId, 'payplus_response');
         $checkInvoiceSend = WC_PayPlus_Meta_Data::get_meta($orderId, 'payplus_check_invoice_send', true);
         if ($invoiceManualList) {
             $invoiceManualList = is_array($invoiceManualList) ? $invoiceManualList : explode(",", $invoiceManualList);
