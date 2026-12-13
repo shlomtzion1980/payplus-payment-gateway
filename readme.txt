@@ -86,6 +86,10 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 
 == Changelog ==
 
+== 8.3.8  - 13-12-2026 =
+
+- Security  - Payment return URL: the redirect to the order-received page includes the order key only when the request belongs to the order. Other requests are asked to verify the order email before order details are shown. (Reported by Mike Reavey)
+
 == 8.3.7  - 08-12-2026 =
 
 - Fix       - Invoice+ (Manual mode): prevented a PHP 8+ fatal error when opening an order or subscription in wp-admin with an empty manual document list or empty payment lookup.

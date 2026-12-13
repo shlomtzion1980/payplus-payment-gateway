@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.3.8]  - 12-13-2026 - (Craft)
+
+- Security  - Payment return URL (`?wc-api=payplus_gateway`): the redirect to the order-received page includes the order key only when the request belongs to the order (a per-order return token on the plugin's success URL, the checkout session, the logged-in customer, or a payment page created for that order). Other requests are sent to the order-received page without the key, so WooCommerce asks for the order email before showing order details. Payment handling, statuses, hooks and emails are unchanged. (Reported by Mike Reavey)
+
 ## [8.3.7]  - 12-08-2026 - (Lights)
 
 - Fix       - Invoice+ (Manual mode): prevented a PHP 8+ fatal `TypeError` when opening an order or subscription in wp-admin with an empty manual document list or non-array payment lookup result.

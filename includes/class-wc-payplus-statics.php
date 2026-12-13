@@ -709,6 +709,66 @@ class WC_PayPlus_Statics
         }
 
         /**
+         * Per-order token carried on our own refURL_success so the customer return
+         * proves it belongs to this order even when it arrives without session cookies.
+         *
+         * @param WC_Order $order
+         * @return string
+         */
+        public static function return_token($order)
+        {
+            return substr(hash_hmac('sha256', 'payplus_return|' . $order->get_id() . '|' . $order->get_order_key(), wp_salt('nonce')), 0, 32);
+        }
+
+        /**
+         * True when the customer return request proves it belongs to this order:
+         * our return token or order key, the checkout session, the logged-in owner,
+         * or a page_request_uid we created for this order.
+         *
+         * @param WC_Order $order
+         * @param array    $request Return fields (more_info, page_request_uid, ...).
+         * @return bool
+         */
+        public static function return_owns_order($order, $request = [])
+        {
+            if (!$order instanceof WC_Order) {
+                return false;
+            }
+            $order_id = $order->get_id();
+
+            // phpcs:disable WordPress.Security.NonceVerification.Recommended -- ownership proof for a customer return URL
+            $token = isset($_GET['pp_rt']) ? sanitize_text_field(wp_unslash($_GET['pp_rt'])) : '';
+            $key   = isset($_GET['key']) ? sanitize_text_field(wp_unslash($_GET['key'])) : '';
+            // phpcs:enable WordPress.Security.NonceVerification.Recommended
+            if ($token !== '' && hash_equals(self::return_token($order), $token)) {
+                return true;
+            }
+            if ($key !== '' && hash_equals((string) $order->get_order_key(), $key)) {
+                return true;
+            }
+
+            $customer_id = (int) $order->get_customer_id();
+            if ($customer_id && get_current_user_id() === $customer_id) {
+                return true;
+            }
+
+            if (function_exists('WC') && WC()->session) {
+                foreach (['order_awaiting_payment', 'page_order_awaiting_payment', 'payplus_verified_order'] as $session_key) {
+                    if (absint(WC()->session->get($session_key)) === $order_id) {
+                        return true;
+                    }
+                }
+            }
+
+            $pruid = isset($request['page_request_uid']) && is_scalar($request['page_request_uid']) ? sanitize_text_field((string) $request['page_request_uid']) : '';
+            if ($pruid !== '' && in_array($pruid, array_column(WC_PayPlus_Meta_Data::get_pruid_history($order_id), 'uid'), true)) {
+                return true;
+            }
+
+            return false;
+        }
+
+        /**
          * Setup pages are built from the cart (e.g. 153.25). The Woo order can be
          * higher (shipping/tax). Do not charge unless the PayPlus page amount matches.
          *

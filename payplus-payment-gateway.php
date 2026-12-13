@@ -1408,6 +1408,10 @@ class WC_PayPlus
                 $order = wc_get_order($order_id);
                 // POST returns never carry the session cookie, so the nonce always fails — confirm with PayPlus IPN.
                 ($this->updateStatusesIpn || ($isPostReturn && $order)) ? $this->checkRunIpnResponse($order_id, $order, 1) : null;
+                $redirect_to = add_query_arg('order-received', $order_id, get_permalink(wc_get_page_id('checkout')));
+                if ($isPostReturn && $order) {
+                    $redirect_to = $this->payplus_customer_return_url($order, $_REQUEST); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+                }
                 if (WC()->cart) {
                     WC()->cart->empty_cart();
                 }
@@ -1415,10 +1419,6 @@ class WC_PayPlus
                     WC()->session->__unset('page_order_awaiting_payment');
                 }
                 $this->payplus_clear_pw_gift_cards_session_data();
-                $redirect_to = add_query_arg('order-received', $order_id, get_permalink(wc_get_page_id('checkout')));
-                if ($isPostReturn && $order) {
-                    $redirect_to = $this->get_main_payplus_gateway()->get_return_url($order);
-                }
                 $this->payplus_redirect_graceful($redirect_to);
                 // payplus_redirect_graceful() returns without exiting for non-browser requests.
                 exit;
@@ -1509,7 +1509,7 @@ class WC_PayPlus
                     $order = wc_get_order($order_id);
                 }
 
-                $linkRedirect = esc_url_raw($this->payplus_gateway->get_return_url($order));
+                $linkRedirect = esc_url_raw($this->payplus_customer_return_url($order, $REQUEST));
 
                 if (isset($REQUEST['paymentPayPlusDashboard']) && !empty($REQUEST['paymentPayPlusDashboard'])) {
                     $order_id = $REQUEST['more_info'];
@@ -1547,7 +1547,7 @@ class WC_PayPlus
                     payplus_Add_log_payplus($wpdb->last_error);
                 }
                 $order = wc_get_order($order_id);
-                $linkRedirect = esc_url_raw($this->payplus_gateway->get_return_url($order));
+                $linkRedirect = esc_url_raw($this->payplus_customer_return_url($order, $REQUEST));
 
                 // Check if payment was initiated from admin dashboard
                 if (isset($REQUEST['paymentPayPlusDashboard']) && !empty($REQUEST['paymentPayPlusDashboard'])) {
@@ -1575,7 +1575,7 @@ class WC_PayPlus
             $order_id = isset($_GET['success_order_id']) ? intval($_GET['success_order_id']) : 0;
             $order = wc_get_order($order_id);
             if ($order) {
-                $linkRedirect = esc_url_raw($this->payplus_gateway->get_return_url($order));
+                $linkRedirect = esc_url_raw($this->payplus_customer_return_url($order, $REQUEST));
                 WC()->session->__unset('save_payment_method');
                 WC()->session->__unset('order_awaiting_payment');
                 WC()->session->__unset('page_order_awaiting_payment');
@@ -1701,6 +1701,28 @@ class WC_PayPlus
             'order_key'          => $order_key,
             'order_received_url' => $order->get_checkout_order_received_url(),
         ]);
+    }
+
+    /**
+     * Thank-you URL for a customer return. The order key is only included when the
+     * request proves it belongs to the order; otherwise WooCommerce asks for the
+     * order email before showing any order details.
+     *
+     * @param WC_Order|false $order
+     * @param array          $request Return fields (more_info, page_request_uid, ...).
+     * @return string
+     */
+    private function payplus_customer_return_url($order, $request = [])
+    {
+        $gateway = $this->get_main_payplus_gateway();
+        if (!$order instanceof WC_Order) {
+            return $gateway->get_return_url($order);
+        }
+        if (WC_PayPlus_Statics::return_owns_order($order, is_array($request) ? $request : [])) {
+            return $gateway->get_return_url($order);
+        }
+        $gateway->payplus_add_log_all('payplus_ipn_response', $order->get_id() . ': customer return without order proof - redirecting to the thank-you page without the order key');
+        return add_query_arg('order-received', $order->get_id(), get_permalink(wc_get_page_id('checkout')));
     }
 
     /**
