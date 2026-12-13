@@ -4,2817 +4,2049 @@ if (!defined('ABSPATH')) {
 }
 
 /**
- * Handles PayPlus Product Syncing functionality
+ * PayPlus Product Syncer - PayPlus App Integration (developer guide v1.3).
+ *
+ * The store is a "PayPlus app" for one merchant:
+ *  - signs every request with the app key / secret (X-App-Key, X-Timestamp, X-Hmac),
+ *  - logs in with the merchant's own PayPlus API key + secret key to get a bearer token,
+ *  - installs the app and registers the merchant's BULK_PRODUCTS / BULK_CATEGORIES import routes,
+ *  - answers "Sync now" with a JSON Lines catalog file,
+ *  - sends catalog events (create / update / delete) when products or categories change,
+ *  - receives signed INVENTORY events and applies the stock delta.
  */
 class WC_PayPlus_Product_Syncer
 {
+    const LOG_SOURCE       = 'payplus-product-syncer';
+    const API_PATH         = '/v1/payplus-api';
+    const REST_NAMESPACE   = 'payplus/v1';
+    const EXPORT_DIR       = 'payplus-syncer';
+    const MAX_LINE_BYTES   = 2000000;
+    const EXPORT_BATCH     = 200;
+    const EXPORT_STALL     = 900;
+    const STATUS_POLL      = 120;
+    const STATUS_MAX_POLLS = 60;
+
+    /** @var bool Set while applying a stock change that came from PayPlus, so it is not echoed back. */
     private static $skip_stock_sync = false;
 
-    private static $sent_product_ids = array();
+    /** @var array<int,string> Product ids queued during this request (id => ISO time). */
+    private static $pending_products = array();
 
-    private static $order_stock_context = null;
+    /** @var array<int,string> Product ids queued for delete during this request (id => ISO time). */
+    private static $pending_deletes = array();
 
-    private static function get_site_uid()
-    {
-        $uid = get_option('payplus_site_uid');
-        if (empty($uid)) {
-            $uid = wp_generate_uuid4();
-            add_option('payplus_site_uid', $uid, '', 'no');
-        }
-        return $uid;
-    }
+    /** @var bool */
+    private static $shutdown_registered = false;
 
     /**
-     * Constructor - Register AJAX handlers
+     * Constructor - register hooks.
      */
     public function __construct()
     {
-        add_action('wp_ajax_payplus_get_products_json', [__CLASS__, 'ajax_get_products_json']);
-        add_action('wp_ajax_payplus_send_products_to_gateway', [__CLASS__, 'ajax_send_products_to_gateway']);
-        add_action('wp_ajax_payplus_activate_product_syncer', [__CLASS__, 'ajax_activate_product_syncer']);
-        add_action('wp_ajax_payplus_deactivate_product_syncer', [__CLASS__, 'ajax_deactivate_product_syncer']);
-        add_action('wp_ajax_payplus_force_deactivate_product_syncer', [__CLASS__, 'ajax_force_deactivate_product_syncer']);
-        add_action('wp_ajax_payplus_toggle_auto_sync', [__CLASS__, 'ajax_toggle_auto_sync']);
-        add_action('payplus_run_export_job', [__CLASS__, 'run_export_job'], 10, 1);
+        add_action('wp_ajax_payplus_syncer_save_settings', [__CLASS__, 'ajax_save_settings']);
+        add_action('wp_ajax_payplus_syncer_connect', [__CLASS__, 'ajax_connect']);
+        add_action('wp_ajax_payplus_syncer_disconnect', [__CLASS__, 'ajax_disconnect']);
+        add_action('wp_ajax_payplus_syncer_force_disconnect', [__CLASS__, 'ajax_force_disconnect']);
+        add_action('wp_ajax_payplus_syncer_toggle_auto_sync', [__CLASS__, 'ajax_toggle_auto_sync']);
+        add_action('wp_ajax_payplus_syncer_sync_all', [__CLASS__, 'ajax_sync_all']);
+
+        // Background jobs (Action Scheduler when available, WP-Cron otherwise).
+        add_action('payplus_syncer_run_export', [__CLASS__, 'run_export_job'], 10, 3);
+        add_action('payplus_syncer_export_batch', [__CLASS__, 'job_export_batch'], 10, 1);
+        add_action('payplus_syncer_export_finalize', [__CLASS__, 'job_export_finalize'], 10, 1);
+        add_action('payplus_syncer_export_send', [__CLASS__, 'job_export_send'], 10, 1);
+        add_action('payplus_syncer_export_status', [__CLASS__, 'job_export_status'], 10, 1);
+        add_action('payplus_syncer_export_watchdog', [__CLASS__, 'job_export_watchdog'], 10, 1);
+        add_action('payplus_syncer_send_product', [__CLASS__, 'job_send_product'], 10, 2);
+        add_action('payplus_syncer_delete_product', [__CLASS__, 'job_delete_product'], 10, 2);
+        add_action('payplus_syncer_send_category', [__CLASS__, 'job_send_category'], 10, 2);
+        add_action('payplus_syncer_delete_category', [__CLASS__, 'job_delete_category'], 10, 2);
+        add_action('payplus_syncer_sync_all_job', [__CLASS__, 'job_sync_all'], 10, 1);
+        add_action('payplus_syncer_cleanup_file', [__CLASS__, 'job_cleanup_file'], 10, 1);
 
         $settings = get_option('woocommerce_payplus-payment-gateway_settings');
-        if (!empty($settings['enable_partners_features']) && $settings['enable_partners_features'] === 'yes') {
-            add_action('rest_api_init', [__CLASS__, 'register_rest_routes']);
+        if (empty($settings['enable_partners_features']) || $settings['enable_partners_features'] !== 'yes') {
+            return;
+        }
 
-            $token     = get_option('payplus_product_syncer_token', '');
-            $auto_sync = get_option('payplus_product_syncer_auto_sync', 'no');
-            if (!empty($token) && $auto_sync === 'yes') {
-                add_action('woocommerce_new_product', [__CLASS__, 'on_product_created'], 10, 1);
-                add_action('woocommerce_update_product', [__CLASS__, 'on_product_updated'], 10, 1);
-                add_action('wp_trash_post', [__CLASS__, 'on_product_trashed'], 10, 1);
-                add_action('delete_post', [__CLASS__, 'on_variation_deleted'], 10, 1);
-                add_action('woocommerce_payment_complete', [__CLASS__, 'set_order_stock_context'], 5, 1);
-                add_action('woocommerce_order_status_completed', [__CLASS__, 'set_order_stock_context'], 5, 1);
-                add_action('woocommerce_order_status_processing', [__CLASS__, 'set_order_stock_context'], 5, 1);
-                add_action('woocommerce_order_status_on-hold', [__CLASS__, 'set_order_stock_context'], 5, 1);
-                add_action('woocommerce_order_status_cancelled', [__CLASS__, 'set_order_stock_context'], 5, 1);
-                add_action('woocommerce_order_status_pending', [__CLASS__, 'set_order_stock_context'], 5, 1);
-                add_action('woocommerce_product_set_stock', [__CLASS__, 'on_product_stock_changed'], 10, 1);
-                add_action('woocommerce_variation_set_stock', [__CLASS__, 'on_variation_stock_changed'], 10, 1);
+        add_action('rest_api_init', [__CLASS__, 'register_rest_routes']);
+
+        if (self::is_installed() && get_option('payplus_syncer_auto_sync', 'no') === 'yes') {
+            add_action('woocommerce_new_product', [__CLASS__, 'on_product_saved'], 20, 1);
+            add_action('woocommerce_update_product', [__CLASS__, 'on_product_saved'], 20, 1);
+            add_action('woocommerce_new_product_variation', [__CLASS__, 'on_product_saved'], 20, 1);
+            add_action('woocommerce_update_product_variation', [__CLASS__, 'on_product_saved'], 20, 1);
+            add_action('untrashed_post', [__CLASS__, 'on_product_saved'], 20, 1);
+            add_action('wp_trash_post', [__CLASS__, 'on_product_removed'], 10, 1);
+            add_action('before_delete_post', [__CLASS__, 'on_product_removed'], 10, 1);
+            add_action('woocommerce_product_set_stock', [__CLASS__, 'on_stock_changed'], 10, 1);
+            add_action('woocommerce_variation_set_stock', [__CLASS__, 'on_stock_changed'], 10, 1);
+            add_action('created_product_cat', [__CLASS__, 'on_category_saved'], 10, 1);
+            add_action('edited_product_cat', [__CLASS__, 'on_category_saved'], 10, 1);
+            add_action('delete_product_cat', [__CLASS__, 'on_category_deleted'], 10, 4);
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * Settings / state helpers
+     * ---------------------------------------------------------------- */
+
+    private static function log($level, $message)
+    {
+        if (!function_exists('wc_get_logger')) {
+            return;
+        }
+        wc_get_logger()->log($level, $message, array('source' => self::LOG_SOURCE));
+    }
+
+    private static function is_test_mode()
+    {
+        $options = get_option('woocommerce_payplus-payment-gateway_settings');
+        return isset($options['api_test_mode']) && $options['api_test_mode'] === 'yes';
+    }
+
+    /**
+     * Merchant's own PayPlus API key + secret key (used only for the login).
+     *
+     * @return array{0:string,1:string}
+     */
+    private static function get_merchant_keys()
+    {
+        $options = get_option('woocommerce_payplus-payment-gateway_settings');
+        $test    = self::is_test_mode();
+        $api     = $test ? ($options['dev_api_key'] ?? '') : ($options['api_key'] ?? '');
+        $secret  = $test ? ($options['dev_secret_key'] ?? '') : ($options['secret_key'] ?? '');
+        return array((string) $api, (string) $secret);
+    }
+
+    /**
+     * Integration gateway base URL for the current mode (plugin constants, like the payment API URLs).
+     * The syncer calls {base}/v1/payplus-api/...
+     */
+    public static function get_base_url()
+    {
+        if (self::is_test_mode()) {
+            $base = defined('PAYPLUS_INTEGRATION_URL_DEV') ? PAYPLUS_INTEGRATION_URL_DEV : '';
+        } else {
+            $base = defined('PAYPLUS_INTEGRATION_URL_PRODUCTION') ? PAYPLUS_INTEGRATION_URL_PRODUCTION : '';
+        }
+        return untrailingslashit((string) apply_filters('payplus_syncer_base_url', $base));
+    }
+
+    /**
+     * Identity (login / refresh) URL for the current mode (plugin constants).
+     */
+    public static function get_identity_url()
+    {
+        if (self::is_test_mode()) {
+            $url = defined('PAYPLUS_INTEGRATION_IDENTITY_URL_DEV') ? PAYPLUS_INTEGRATION_IDENTITY_URL_DEV : '';
+        } else {
+            $url = defined('PAYPLUS_INTEGRATION_IDENTITY_URL_PRODUCTION') ? PAYPLUS_INTEGRATION_IDENTITY_URL_PRODUCTION : '';
+        }
+        return untrailingslashit((string) apply_filters('payplus_syncer_identity_url', $url));
+    }
+
+    private static function get_app_key()
+    {
+        return trim((string) get_option('payplus_syncer_app_key', ''));
+    }
+
+    private static function get_app_secret()
+    {
+        return self::decrypt((string) get_option('payplus_syncer_app_secret', ''));
+    }
+
+    private static function is_installed()
+    {
+        return get_option('payplus_syncer_company_uuid', '') !== '' && get_option('payplus_syncer_installed', 'no') === 'yes';
+    }
+
+    private static function has_app_config()
+    {
+        return self::get_app_key() !== '' && self::get_app_secret() !== '' && self::get_base_url() !== '' && self::get_identity_url() !== '';
+    }
+
+    private static function missing_config_message()
+    {
+        $missing = array();
+        if (self::get_app_key() === '') {
+            $missing[] = __('app key', 'payplus-payment-gateway');
+        }
+        if (self::get_app_secret() === '') {
+            $missing[] = __('app secret', 'payplus-payment-gateway');
+        }
+        $parts = array();
+        if ($missing) {
+            $parts[] = sprintf(
+                /* translators: %s: missing fields */
+                __('Missing %s: issued by PayPlus when the app is registered (not returned by the login). Enter them above and save.', 'payplus-payment-gateway'),
+                implode(', ', $missing)
+            );
+        }
+        if (self::get_base_url() === '' || self::get_identity_url() === '') {
+            $parts[] = self::is_test_mode()
+                ? __('The test integration URLs are not set.', 'payplus-payment-gateway')
+                : __('Live mode: the production integration URLs from PayPlus are not set yet. Use test mode for now.', 'payplus-payment-gateway');
+        }
+        return implode(' ', $parts);
+    }
+
+    /* Secrets and tokens are stored encrypted (never autoloaded). */
+    private static function encrypt($plain)
+    {
+        $plain = (string) $plain;
+        if ($plain === '') {
+            return '';
+        }
+        if (!function_exists('openssl_encrypt')) {
+            return 'p:' . bin2hex($plain); // No OpenSSL on this server: stored as-is (never autoloaded).
+        }
+        $key    = hash('sha256', wp_salt('auth'), true);
+        $iv     = random_bytes(16);
+        $cipher = openssl_encrypt($plain, 'aes-256-cbc', $key, OPENSSL_RAW_DATA, $iv);
+        return 'e:' . bin2hex($iv . $cipher);
+    }
+
+    private static function decrypt($stored)
+    {
+        $stored = (string) $stored;
+        if ($stored === '') {
+            return '';
+        }
+        if (strpos($stored, 'p:') === 0) {
+            $plain = hex2bin(substr($stored, 2));
+            return is_string($plain) ? $plain : '';
+        }
+        if (strpos($stored, 'e:') !== 0 || !function_exists('openssl_decrypt')) {
+            return '';
+        }
+        $raw = hex2bin(substr($stored, 2));
+        if (!is_string($raw) || strlen($raw) < 17) {
+            return '';
+        }
+        $key   = hash('sha256', wp_salt('auth'), true);
+        $plain = openssl_decrypt(substr($raw, 16), 'aes-256-cbc', $key, OPENSSL_RAW_DATA, substr($raw, 0, 16));
+        return is_string($plain) ? $plain : '';
+    }
+
+    private static function update_secret_option($name, $value)
+    {
+        if (get_option($name, null) === null) {
+            add_option($name, $value, '', 'no');
+        } else {
+            update_option($name, $value, false);
+        }
+    }
+
+    private static function iso_now()
+    {
+        return gmdate('Y-m-d\TH:i:s\Z');
+    }
+
+    /* ------------------------------------------------------------------
+     * HTTP: signing, login / refresh, requests
+     * ---------------------------------------------------------------- */
+
+    /**
+     * Low level request. Returns array(code, json, raw) or WP_Error.
+     */
+    private static function http($method, $url, $body, $headers)
+    {
+        $args = array(
+            'method'      => $method,
+            'timeout'     => 25,
+            'redirection' => 0,
+            'headers'     => $headers,
+        );
+        if ($body !== null && $body !== '') {
+            $args['body'] = $body;
+        }
+        $response = wp_remote_request($url, $args);
+        if (is_wp_error($response)) {
+            return $response;
+        }
+        $raw = wp_remote_retrieve_body($response);
+        return array(
+            'code' => (int) wp_remote_retrieve_response_code($response),
+            'json' => json_decode($raw, true),
+            'raw'  => $raw,
+        );
+    }
+
+    /**
+     * Identity service call (login / refresh): JSON, NOT signed.
+     */
+    private static function identity_call($path, $payload)
+    {
+        $identity = self::get_identity_url();
+        if ($identity === '') {
+            return new WP_Error('payplus_syncer_no_identity', __('Identity URL is not set.', 'payplus-payment-gateway'));
+        }
+        $url = $identity . $path;
+        self::log('info', 'Identity request: POST ' . $url . ' payload ' . wp_json_encode(self::mask_secrets($payload)));
+
+        $res = self::http('POST', $url, wp_json_encode($payload), array('Content-Type' => 'application/json'));
+
+        if (is_wp_error($res)) {
+            self::log('error', 'Identity response: POST ' . $url . ' - ' . $res->get_error_message());
+            return $res;
+        }
+        $body = is_array($res['json']) ? wp_json_encode(self::mask_secrets($res['json'])) : self::trunc($res['raw'], 2000);
+        self::log($res['code'] === 200 ? 'info' : 'error', 'Identity response: POST ' . $url . ' -> HTTP ' . $res['code'] . ' body ' . $body);
+        return $res;
+    }
+
+    /**
+     * Copy of a login / refresh payload or response that is safe to log: keys, secrets and tokens are masked.
+     */
+    private static function mask_secrets($data)
+    {
+        if (!is_array($data)) {
+            return $data;
+        }
+        foreach ($data as $key => $value) {
+            if (is_array($value)) {
+                $data[$key] = self::mask_secrets($value);
+            } elseif ($key === 'password' && is_string($value)) {
+                $data[$key] = '*** (' . strlen($value) . ' chars)';
+            } elseif (in_array($key, array('username', 'access_token', 'refresh_token'), true) && is_string($value)) {
+                $data[$key] = self::mask_value($value);
             }
         }
+        return $data;
     }
 
-    /**
-     * Register REST API routes for the product syncer.
-     */
-    public static function register_rest_routes()
+    private static function mask_value($value)
     {
-        register_rest_route('payplus/v1', '/products', [
-            'methods'             => 'GET',
-            'callback'            => [__CLASS__, 'rest_get_products'],
-            'permission_callback' => [__CLASS__, 'rest_permission_check'],
-            'args'                => [
-                'page' => [
-                    'default'           => 1,
-                    'sanitize_callback' => 'absint',
-                    'validate_callback' => function ($value) {
-                        return is_numeric($value) && intval($value) >= 1;
-                    },
-                ],
-                'per_page' => [
-                    'default'           => 50,
-                    'sanitize_callback' => 'absint',
-                    'validate_callback' => function ($value) {
-                        return is_numeric($value) && intval($value) >= 1 && intval($value) <= 200;
-                    },
-                ],
-            ],
-        ]);
-
-        register_rest_route('payplus/v1', '/products/export', [
-            'methods'             => 'POST',
-            'callback'            => [__CLASS__, 'rest_export_products'],
-            'permission_callback' => [__CLASS__, 'rest_permission_check'],
-        ]);
-
-        register_rest_route('payplus/v1', '/products/export', [
-            'methods'             => 'DELETE',
-            'callback'            => [__CLASS__, 'rest_delete_export'],
-            'permission_callback' => [__CLASS__, 'rest_permission_check'],
-            'args'                => [
-                'file' => [
-                    'required'          => true,
-                    'sanitize_callback' => 'sanitize_file_name',
-                ],
-            ],
-        ]);
-
-        register_rest_route('payplus/v1', '/products/inventory', [
-            'methods'             => 'POST',
-            'callback'            => [__CLASS__, 'rest_update_inventory'],
-            'permission_callback' => [__CLASS__, 'rest_permission_check'],
-        ]);
-
-        register_rest_route('payplus/v1', '/products/inventory/bulk', [
-            'methods'             => 'POST',
-            'callback'            => [__CLASS__, 'rest_update_inventory_bulk'],
-            'permission_callback' => [__CLASS__, 'rest_permission_check'],
-        ]);
-
-        register_rest_route('payplus/v1', '/products/activated', [
-            'methods'             => 'POST',
-            'callback'            => [__CLASS__, 'rest_activated'],
-            'permission_callback' => [__CLASS__, 'rest_permission_check'],
-        ]);
-
-        register_rest_route('payplus/v1', '/products/(?P<id>\d+)', [
-            'methods'             => 'GET',
-            'callback'            => [__CLASS__, 'rest_get_single_product'],
-            'permission_callback' => [__CLASS__, 'rest_permission_check'],
-            'args'                => [
-                'id' => [
-                    'required'          => true,
-                    'sanitize_callback' => 'absint',
-                ],
-                'by' => [
-                    'default'           => 'id',
-                    'sanitize_callback' => 'sanitize_text_field',
-                    'validate_callback' => function ($value) {
-                        return in_array($value, ['id', 'external_id'], true);
-                    },
-                ],
-            ],
-        ]);
+        $len = strlen($value);
+        if ($len <= 8) {
+            return str_repeat('*', $len);
+        }
+        return substr($value, 0, 4) . '...' . substr($value, -4) . ' (' . $len . ' chars)';
     }
 
-    /**
-     * Permission check for the REST endpoint.
-     * Validates the request via PayPlus API key + secret key sent in the Authorization header.
-     */
-    public static function rest_permission_check(WP_REST_Request $request)
+    private static function store_tokens($json)
     {
-        $logger = wc_get_logger();
-        $logCtx = array('source' => 'payplus-product-syncer');
-        $route  = $request->get_route();
-        $method = $request->get_method();
-
-        $logger->info("REST permission_check — {$method} {$route}", $logCtx);
-
-        $auth_header = $request->get_header('Authorization');
-        if (empty($auth_header)) {
-            $logger->error('REST permission_check — Missing Authorization header.', $logCtx);
-            return new WP_Error(
-                'rest_forbidden',
-                __('Missing Authorization header.', 'payplus-payment-gateway'),
-                ['status' => 401]
-            );
+        if (is_array($json) && empty($json['access_token']) && isset($json['data']) && is_array($json['data'])) {
+            $json = $json['data'];
         }
-
-        $logger->info('REST permission_check — Auth header received (length: ' . strlen($auth_header) . ')', $logCtx);
-
-        $credentials = json_decode($auth_header, true);
-        if (!is_array($credentials) || empty($credentials['api_key']) || empty($credentials['secret_key'])) {
-            $logger->error('REST permission_check — Invalid Authorization format. Raw (first 80): ' . substr($auth_header, 0, 80), $logCtx);
-            return new WP_Error(
-                'rest_forbidden',
-                __('Invalid Authorization format. Expected JSON with api_key and secret_key.', 'payplus-payment-gateway'),
-                ['status' => 401]
-            );
+        if (!is_array($json) || empty($json['access_token'])) {
+            return false;
         }
-
-        $settings = get_option('woocommerce_payplus-payment-gateway_settings');
-        $test_mode = isset($settings['api_test_mode']) && $settings['api_test_mode'] === 'yes';
-
-        $stored_api_key    = $test_mode ? ($settings['dev_api_key'] ?? '') : ($settings['api_key'] ?? '');
-        $stored_secret_key = $test_mode ? ($settings['dev_secret_key'] ?? '') : ($settings['secret_key'] ?? '');
-
-        $logger->info('REST permission_check — test_mode: ' . ($test_mode ? 'yes' : 'no')
-            . ' | stored_api_key set: ' . (!empty($stored_api_key) ? 'yes (ends …' . substr($stored_api_key, -4) . ')' : 'NO')
-            . ' | incoming_api_key ends: …' . substr($credentials['api_key'], -4)
-            . ' | keys_match: ' . (hash_equals($stored_api_key, $credentials['api_key']) ? 'yes' : 'NO')
-            . ' | secrets_match: ' . (hash_equals($stored_secret_key, $credentials['secret_key']) ? 'yes' : 'NO'), $logCtx);
-
-        if (
-            !hash_equals($stored_api_key, $credentials['api_key']) ||
-            !hash_equals($stored_secret_key, $credentials['secret_key'])
-        ) {
-            return new WP_Error(
-                'rest_forbidden',
-                __('Invalid API credentials.', 'payplus-payment-gateway'),
-                ['status' => 403]
-            );
+        $old     = self::get_tokens();
+        $expires = isset($json['expires_in']) ? (int) $json['expires_in'] : 86400;
+        $refresh = !empty($json['refresh_token']) ? (string) $json['refresh_token'] : ($old['refresh_token'] ?? '');
+        $refresh_expires = 0;
+        if (!empty($json['refresh_token_expires_at'])) {
+            $ts = strtotime((string) $json['refresh_token_expires_at']);
+            $refresh_expires = $ts ? $ts : 0;
+        } elseif (!empty($old['refresh_expires_at']) && empty($json['refresh_token'])) {
+            $refresh_expires = (int) $old['refresh_expires_at'];
         }
+        $data = array(
+            'access_token'       => (string) $json['access_token'],
+            'expires_at'         => time() + $expires,
+            'refresh_token'      => $refresh,
+            'refresh_expires_at' => $refresh_expires,
+        );
+        self::update_secret_option('payplus_syncer_tokens', self::encrypt(wp_json_encode($data)));
+        return true;
+    }
 
+    private static function get_tokens()
+    {
+        $data = json_decode(self::decrypt((string) get_option('payplus_syncer_tokens', '')), true);
+        return is_array($data) ? $data : array();
+    }
+
+    private static function login()
+    {
+        list($api_key, $secret_key) = self::get_merchant_keys();
+        $mode = self::is_test_mode() ? 'test (dev_api_key / dev_secret_key)' : 'live (api_key / secret_key)';
+        self::log('info', 'Merchant login started, mode ' . $mode . '.');
+        if ($api_key === '' || $secret_key === '') {
+            self::log('error', 'Merchant login aborted: API key or secret key is empty in the gateway settings for mode ' . $mode . '.');
+            return new WP_Error('payplus_syncer_no_keys', __('The PayPlus API key / secret key are not set in the gateway settings (for the current mode).', 'payplus-payment-gateway'));
+        }
+        $res = self::identity_call('/login', array(
+            'username'  => $api_key,
+            'password'  => $secret_key,
+            'user_type' => 'company',
+        ));
+        if (is_wp_error($res)) {
+            return $res;
+        }
+        if ($res['code'] !== 200 || !self::store_tokens($res['json'])) {
+            $json = is_array($res['json']) ? $res['json'] : array();
+            $desc = $json['results']['description'] ?? $json['description'] ?? $json['message'] ?? $json['error'] ?? '';
+            $desc = is_string($desc) ? $desc : '';
+            self::log('error', 'Merchant login failed: HTTP ' . $res['code'] . ' ' . $desc);
+            return new WP_Error('payplus_syncer_login_failed', sprintf(
+                /* translators: 1: HTTP status, 2: reason */
+                __('Merchant login failed (HTTP %1$d) %2$s', 'payplus-payment-gateway'),
+                $res['code'],
+                $desc
+            ));
+        }
+        $tokens = self::get_tokens();
+        self::log('info', 'Merchant login OK. Token expires ' . gmdate('Y-m-d H:i:s', (int) ($tokens['expires_at'] ?? 0)) . ' UTC, refresh token ' . (empty($tokens['refresh_token']) ? 'missing' : 'saved') . '.');
         return true;
     }
 
     /**
-     * REST callback — receives activation token from PayPlus after app-install login.
-     * POST /wp-json/payplus/v1/products/activated
-     * Authorization: {"api_key":"...","secret_key":"..."}
-     * Body: {"token":"...", "success": true, "message": "Activated Successfully"}
+     * Returns a valid merchant access token (refreshing / logging in when needed).
+     *
+     * @param bool $force Discard the stored token and get a new one.
+     * @return string|WP_Error
      */
-    public static function rest_activated(WP_REST_Request $request)
+    private static function get_access_token($force = false)
     {
-        $logger = wc_get_logger();
-        $logCtx = array('source' => 'payplus-product-syncer');
-
-        $raw_body = $request->get_body();
-        $logger->info('Activated callback — raw body (first 500): ' . substr($raw_body, 0, 500), $logCtx);
-
-        $body    = $request->get_json_params();
-        $token   = isset($body['token']) ? sanitize_text_field($body['token']) : '';
-        $success = isset($body['success']) ? (bool) $body['success'] : false;
-        $message = isset($body['message']) ? sanitize_text_field($body['message']) : '';
-
-        $logger->info('Activated callback — parsed: token=' . ($token ? substr($token, 0, 8) . '…' : '(empty)')
-            . ' | success=' . ($success ? 'true' : 'false')
-            . ' | message=' . $message
-            . ' | all body keys: ' . implode(',', array_keys($body ?: [])), $logCtx);
-
-        if (empty($token)) {
-            $logger->error('Activated callback — REJECTED: no token in body.', $logCtx);
-            return new WP_Error(
-                'missing_token',
-                __('No token provided.', 'payplus-payment-gateway'),
-                array('status' => 400)
-            );
+        $tokens = self::get_tokens();
+        if (!$force && !empty($tokens['access_token']) && (int) $tokens['expires_at'] > time() + 300) {
+            return $tokens['access_token'];
         }
-
-        update_option('payplus_product_syncer_token', $token);
-
-        $stored = get_option('payplus_product_syncer_token', '');
-        $logger->info('Activated callback — Token stored. Verify read-back: ' . ($stored === $token ? 'OK' : 'MISMATCH — stored=' . substr($stored, 0, 8)), $logCtx);
-
-        return new WP_REST_Response(array(
-            'success' => true,
-            'message' => 'Activated Successfully',
-        ), 200);
+        if (!empty($tokens['refresh_token']) && (empty($tokens['refresh_expires_at']) || (int) $tokens['refresh_expires_at'] > time() + 60)) {
+            $res = self::identity_call('/refresh', array('refresh_token' => $tokens['refresh_token']));
+            if (!is_wp_error($res) && $res['code'] === 200 && self::store_tokens($res['json'])) {
+                $tokens = self::get_tokens();
+                return $tokens['access_token'];
+            }
+        }
+        $logged = self::login();
+        if (is_wp_error($logged)) {
+            return $logged;
+        }
+        $tokens = self::get_tokens();
+        return $tokens['access_token'] ?? new WP_Error('payplus_syncer_no_token', __('No access token.', 'payplus-payment-gateway'));
     }
 
     /**
-     * REST callback — return a single product in PayPlus Commerce Format.
-     * GET /wp-json/payplus/v1/products/{id}
-     * Optional query: ?by=external_id  (default: by=id)
+     * Signed request to the PayPlus app gateway.
+     *
+     * @param string      $method     HTTP method.
+     * @param string      $path       Path relative to {base}/v1/payplus-api, or an absolute https URL (callback_url).
+     * @param array|null  $body       JSON body, or null for none.
+     * @param bool        $with_token Add the merchant's bearer token.
+     * @param bool        $retry      Internal: retry once on 401 with a fresh token.
+     * @return array|WP_Error array(code, json, raw)
      */
-    public static function rest_get_single_product(WP_REST_Request $request)
+    private static function api_call($method, $path, $body = null, $with_token = true, $retry = true)
     {
-        $lookup_id = absint($request->get_param('id'));
-        $by        = $request->get_param('by') ?: 'id';
+        if (!self::has_app_config()) {
+            return new WP_Error('payplus_syncer_no_config', __('App key and app secret must be set first, and the integration gateway and identity URLs must be configured for the current mode.', 'payplus-payment-gateway'));
+        }
 
-        if ($by === 'external_id') {
-            $product = wc_get_product($lookup_id);
+        $url = (strpos($path, 'https://') === 0) ? $path : self::get_base_url() . self::API_PATH . $path;
+
+        $raw_body  = ($body === null) ? '' : wp_json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $timestamp = (string) time();
+        $headers   = array(
+            'X-App-Key'   => self::get_app_key(),
+            'X-Timestamp' => $timestamp,
+            'X-Hmac'      => hash_hmac('sha256', $timestamp . '.' . $raw_body, self::get_app_secret()),
+        );
+        if ($raw_body !== '') {
+            $headers['Content-Type'] = 'application/json';
+        }
+        if ($with_token) {
+            $token = self::get_access_token(false);
+            if (is_wp_error($token)) {
+                return $token;
+            }
+            $headers['Authorization'] = 'Bearer ' . $token;
+        }
+
+        self::log('info', sprintf(
+            'Request: %s %s | X-App-Key %s | X-Timestamp %s (%s UTC) | X-Hmac %s | Authorization %s | body %s',
+            $method,
+            $url,
+            $headers['X-App-Key'] === '' ? '(empty)' : self::mask_value($headers['X-App-Key']),
+            $timestamp,
+            gmdate('Y-m-d H:i:s', (int) $timestamp),
+            substr($headers['X-Hmac'], 0, 8) . '...',
+            isset($headers['Authorization']) ? 'Bearer ' . self::mask_value(substr($headers['Authorization'], 7)) : '(none)',
+            $raw_body === '' ? '(none)' : self::trunc($raw_body, 2000)
+        ));
+
+        $res = self::http($method, $url, $raw_body, $headers);
+        if (is_wp_error($res)) {
+            self::log('error', $method . ' ' . $path . ' - ' . $res->get_error_message());
+            return $res;
+        }
+
+        $logged_body = is_array($res['json']) ? wp_json_encode(self::mask_secrets($res['json'])) : self::trunc($res['raw'], 2000);
+        self::log($res['code'] === 200 ? 'info' : 'error', 'Response: ' . $method . ' ' . $url . ' -> HTTP ' . $res['code'] . ' body ' . $logged_body);
+
+        if ($res['code'] === 401 && $with_token && $retry) {
+            self::log('info', $method . ' ' . $path . ': HTTP 401, retrying once with a new merchant token.');
+            $fresh = self::get_access_token(true);
+            if (!is_wp_error($fresh)) {
+                return self::api_call($method, $path, $body, $with_token, false);
+            }
+        }
+
+        $desc = is_array($res['json']) ? ($res['json']['results']['description'] ?? '') : '';
+        self::log($res['code'] === 200 ? 'info' : 'error', $method . ' ' . $path . ' -> HTTP ' . $res['code'] . ($desc ? ' ' . $desc : ''));
+        return $res;
+    }
+
+    /**
+     * Turn a failed api_call result into a readable message.
+     */
+    private static function error_message($res)
+    {
+        if (is_wp_error($res)) {
+            return $res->get_error_message();
+        }
+        $json = is_array($res['json']) ? $res['json'] : array();
+        $desc = $json['results']['description'] ?? '';
+        $msg  = $json['results']['message'] ?? '';
+        $out  = 'HTTP ' . $res['code'];
+        if ($desc) {
+            $out .= ' ' . $desc;
+        }
+        if ($msg) {
+            $out .= ' - ' . $msg;
+        }
+        if (!$desc && !empty($json['error'])) {
+            $out .= ' ' . (is_string($json['error']) ? $json['error'] : '');
+        }
+        return $out;
+    }
+
+    private static function is_ok($res)
+    {
+        return !is_wp_error($res) && $res['code'] === 200;
+    }
+
+    /* ------------------------------------------------------------------
+     * Incoming requests from PayPlus (signed with the app secret)
+     * ---------------------------------------------------------------- */
+
+    /**
+     * REST permission callback: X-PayPlus-Timestamp / X-PayPlus-Hmac = HMAC-SHA256("payplus.{ts}.{raw body}").
+     */
+    public static function verify_payplus_request(WP_REST_Request $request)
+    {
+        $timestamp = (string) $request->get_header('x_payplus_timestamp');
+        $hmac      = (string) $request->get_header('x_payplus_hmac');
+        $secret    = self::get_app_secret();
+
+        // WordPress runs the permission callback twice per request (the second time for the Allow header).
+        static $checked = array();
+        $check_key = md5($request->get_route() . '|' . $timestamp . '|' . $hmac . '|' . $request->get_body());
+        if (isset($checked[$check_key])) {
+            return $checked[$check_key];
+        }
+        $checked[$check_key] = self::check_payplus_signature($request, $timestamp, $hmac, $secret);
+        return $checked[$check_key];
+    }
+
+    private static function check_payplus_signature(WP_REST_Request $request, $timestamp, $hmac, $secret)
+    {
+        $remote_ip = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '';
+        self::log('info', sprintf(
+            'Incoming request: %s %s from %s | X-PayPlus-Timestamp %s | X-PayPlus-Hmac %s | body %s',
+            $request->get_method(),
+            $request->get_route(),
+            $remote_ip,
+            $timestamp === '' ? '(missing)' : $timestamp,
+            $hmac === '' ? '(missing)' : substr($hmac, 0, 8) . '...',
+            self::trunc($request->get_body(), 1000)
+        ));
+
+        $reason = '';
+        if ($timestamp === '' || $hmac === '') {
+            $reason = 'signature headers missing';
+        } elseif ($secret === '') {
+            $reason = 'no app secret saved in the plugin';
+        } elseif (!ctype_digit($timestamp) || abs(time() - (int) $timestamp) > 300) {
+            $reason = 'timestamp more than 5 minutes off (server time ' . time() . ')';
+        }
+        if ($reason !== '') {
+            self::log('error', 'Rejected request from PayPlus (' . $request->get_route() . '): ' . $reason);
+            return new WP_Error('payplus_unauthorized', __('Unauthorized', 'payplus-payment-gateway'), array('status' => 401));
+        }
+        $expected = hash_hmac('sha256', 'payplus.' . $timestamp . '.' . $request->get_body(), $secret);
+        if (!hash_equals($expected, strtolower($hmac))) {
+            self::log('error', 'Rejected request from PayPlus: bad signature (' . $request->get_route() . ')');
+            return new WP_Error('payplus_unauthorized', __('Unauthorized', 'payplus-payment-gateway'), array('status' => 401));
+        }
+        return true;
+    }
+
+    public static function register_rest_routes()
+    {
+        register_rest_route(self::REST_NAMESPACE, '/syncer/export/products', array(
+            'methods'             => 'POST',
+            'callback'            => function (WP_REST_Request $request) {
+                return self::rest_bulk_export($request, 'products');
+            },
+            'permission_callback' => [__CLASS__, 'verify_payplus_request'],
+        ));
+        register_rest_route(self::REST_NAMESPACE, '/syncer/export/categories', array(
+            'methods'             => 'POST',
+            'callback'            => function (WP_REST_Request $request) {
+                return self::rest_bulk_export($request, 'categories');
+            },
+            'permission_callback' => [__CLASS__, 'verify_payplus_request'],
+        ));
+        register_rest_route(self::REST_NAMESPACE, '/syncer/events', array(
+            'methods'             => 'POST',
+            'callback'            => [__CLASS__, 'rest_events'],
+            'permission_callback' => [__CLASS__, 'verify_payplus_request'],
+        ));
+    }
+
+    /**
+     * "Sync now": PayPlus asks for a catalog file. Answer 200 fast, build the file in the background.
+     */
+    private static function rest_bulk_export(WP_REST_Request $request, $type)
+    {
+        $body   = $request->get_json_params();
+        $op     = isset($body['operation_id']) ? sanitize_text_field($body['operation_id']) : '';
+        $raw_cb = isset($body['callback_url']) ? sanitize_text_field($body['callback_url']) : '';
+        $cb     = self::resolve_callback_url($raw_cb);
+        $co     = isset($body['company_uuid']) ? sanitize_text_field($body['company_uuid']) : '';
+
+        if ($op === '' || $cb === '') {
+            self::log('error', 'Bulk ' . $type . ' request refused: ' . ($op === '' ? 'no operation_id' : 'callback_url not on the PayPlus gateway (' . $raw_cb . ')'));
+            return new WP_Error('payplus_bad_request', __('Invalid request.', 'payplus-payment-gateway'), array('status' => 400));
+        }
+        $my_company = (string) get_option('payplus_syncer_company_uuid', '');
+        if ($my_company === '' || ($co !== '' && !hash_equals($my_company, $co))) {
+            self::log('error', 'Bulk ' . $type . ' request for another / unknown company ignored.');
+            return new WP_Error('payplus_bad_request', __('Unknown company.', 'payplus-payment-gateway'), array('status' => 400));
+        }
+
+        // Same operation_id can arrive more than once (retries): export only once.
+        $seen = (array) get_option('payplus_syncer_seen_ops', array());
+        if (in_array($op, $seen, true)) {
+            self::log('info', 'Bulk ' . $type . ' operation ' . $op . ' already received - skipped.');
+            return new WP_REST_Response(array('received' => true), 200);
+        }
+        $seen[] = $op;
+        $seen   = array_slice($seen, -50);
+        self::update_secret_option('payplus_syncer_seen_ops', $seen);
+
+        self::log('info', 'Bulk ' . $type . ' operation ' . $op . ' received.');
+        self::enqueue('payplus_syncer_run_export', array($type, $op, $cb));
+
+        return new WP_REST_Response(array('received' => true), 200);
+    }
+
+    /**
+     * callback_url can be absolute ({base}/v1/payplus-api/...) or relative to the gateway (/v1/payplus-api/...).
+     * Only URLs on the configured gateway are accepted, because the merchant token is sent there.
+     *
+     * @return string Absolute URL, or '' when not allowed.
+     */
+    private static function resolve_callback_url($callback_url)
+    {
+        $callback_url = trim((string) $callback_url);
+        $base         = self::get_base_url();
+        if ($callback_url === '' || $base === '' || strpos($callback_url, '..') !== false) {
+            return '';
+        }
+        if (strpos($callback_url, self::API_PATH . '/') === 0) {
+            return $base . $callback_url;
+        }
+        if (strpos($callback_url, $base . self::API_PATH . '/') === 0) {
+            return $callback_url;
+        }
+        return '';
+    }
+
+    /**
+     * App events (INVENTORY / ORDER / TRANSACTION). Only INVENTORY changes anything in WooCommerce.
+     */
+    public static function rest_events(WP_REST_Request $request)
+    {
+        $body     = $request->get_json_params();
+        $event_id = isset($body['event_id']) ? sanitize_text_field($body['event_id']) : '';
+        $event    = isset($body['event']) ? sanitize_text_field($body['event']) : '';
+
+        if ($event_id === '' || $event === '') {
+            return new WP_Error('payplus_bad_request', __('Invalid event.', 'payplus-payment-gateway'), array('status' => 400));
+        }
+
+        // App webhooks can be shared by several merchants: only act on this store's company.
+        $company    = isset($body['company_uuid']) ? sanitize_text_field($body['company_uuid']) : '';
+        $my_company = (string) get_option('payplus_syncer_company_uuid', '');
+        if ($my_company === '' || !hash_equals($my_company, $company)) {
+            self::log('info', 'Event ' . $event . ' ' . $event_id . ' for company ' . $company . ' ignored (not this store).');
+            return new WP_REST_Response(array('received' => true, 'ignored' => true), 200);
+        }
+
+        $key = 'payplus_syncer_ev_' . md5($event_id);
+        if (get_transient($key)) {
+            return new WP_REST_Response(array('received' => true, 'duplicate' => true), 200);
+        }
+        set_transient($key, 1, DAY_IN_SECONDS);
+
+        if ($event === 'INVENTORY_CHANGED' && !empty($body['items']) && is_array($body['items'])) {
+            self::apply_inventory_event($body);
         } else {
-            $product = wc_get_product($lookup_id);
+            self::log('info', 'Event received (not applied): ' . $event . ' ' . $event_id);
+        }
+        return new WP_REST_Response(array('received' => true), 200);
+    }
+
+    private static function apply_inventory_event($body)
+    {
+        $reason = isset($body['reason']) ? sanitize_text_field($body['reason']) : '';
+        foreach ($body['items'] as $item) {
+            if (!is_array($item) || !isset($item['delta'])) {
+                continue;
+            }
+            $ext_id = $item['external_variant_id'] ?? ($item['external_product_id'] ?? '');
+            $delta  = (int) $item['delta'];
+            $pid    = absint($ext_id);
+            if (!$pid || $delta === 0) {
+                continue;
+            }
+            $product = wc_get_product($pid);
+            if (!$product || !$product->managing_stock()) {
+                continue;
+            }
+            self::$skip_stock_sync = true;
+            wc_update_product_stock($product, abs($delta), $delta < 0 ? 'decrease' : 'increase');
+            self::$skip_stock_sync = false;
+            self::log('info', sprintf('Inventory %s: #%d delta %d', $reason, $pid, $delta));
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * Background job queue
+     * ---------------------------------------------------------------- */
+
+    private static function enqueue($hook, $args, $delay = 0)
+    {
+        if (function_exists('as_enqueue_async_action') && $delay === 0) {
+            as_enqueue_async_action($hook, $args, 'payplus-syncer');
+            return;
+        }
+        if (function_exists('as_schedule_single_action')) {
+            as_schedule_single_action(time() + $delay, $hook, $args, 'payplus-syncer');
+            return;
+        }
+        wp_schedule_single_event(time() + $delay, $hook, $args);
+        if ($delay === 0) {
+            spawn_cron();
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * Full catalog export (JSON Lines) for "Sync now"
+     * ---------------------------------------------------------------- */
+
+    /*
+     * The export runs as a chain of background jobs so no single request has to handle the whole catalog:
+     *   run_export_job   -> creates a work folder and the export state
+     *   export_batch     -> EXPORT_BATCH items per job, each batch written to its own part file
+     *   export_finalize  -> joins the parts into one .jsonl.gz in uploads and sends the link to callback_url
+     *   export_status    -> polls GET /bulk-operations/{id} and deletes the file when PayPlus is done
+     *   export_watchdog  -> reports FAILED to PayPlus when the chain stops, then cleans up
+     */
+
+    private static function export_state_key($operation_id)
+    {
+        return 'payplus_syncer_export_' . md5((string) $operation_id);
+    }
+
+    private static function get_export_state($key)
+    {
+        $state = get_option($key, array());
+        return is_array($state) ? $state : array();
+    }
+
+    private static function save_export_state($key, $state)
+    {
+        $state['updated'] = time();
+        self::update_secret_option($key, $state);
+        return $state;
+    }
+
+    /**
+     * @return WP_Filesystem_Base|WP_Error
+     */
+    private static function filesystem()
+    {
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        WP_Filesystem();
+        global $wp_filesystem;
+        if (!$wp_filesystem) {
+            return new WP_Error('payplus_syncer_fs', __('The file system is not writable.', 'payplus-payment-gateway'));
+        }
+        return $wp_filesystem;
+    }
+
+    /**
+     * Export folder in uploads.
+     *
+     * @return array{path:string,url:string}|WP_Error
+     */
+    private static function export_dir()
+    {
+        $upload = wp_upload_dir();
+        if (!empty($upload['error'])) {
+            return new WP_Error('payplus_syncer_upload', $upload['error']);
+        }
+        $path = trailingslashit($upload['basedir']) . self::EXPORT_DIR;
+        $url  = trailingslashit($upload['baseurl']) . self::EXPORT_DIR;
+        if (strpos($url, 'https://') !== 0) {
+            return new WP_Error('payplus_syncer_https', __('The uploads URL is not a public https URL.', 'payplus-payment-gateway'));
+        }
+        if (!wp_mkdir_p($path)) {
+            return new WP_Error('payplus_syncer_dir', __('Could not create the export folder.', 'payplus-payment-gateway'));
+        }
+        $fs = self::filesystem();
+        if (is_wp_error($fs)) {
+            return $fs;
+        }
+        if (!$fs->exists($path . '/index.php')) {
+            $fs->put_contents($path . '/index.php', "<?php\n// Silence is golden.\n", FS_CHMOD_FILE);
+        }
+        return array('path' => $path, 'url' => $url);
+    }
+
+    public static function run_export_job($type, $operation_id, $callback_url)
+    {
+        $type = $type === 'categories' ? 'categories' : 'products';
+        $key  = self::export_state_key($operation_id);
+        if (self::get_export_state($key)) {
+            self::log('info', 'Export ' . $operation_id . ' already running - skipped.');
+            return;
+        }
+        self::log('info', 'Export started: ' . $type . ' ' . $operation_id);
+
+        $dir = self::export_dir();
+        if (is_wp_error($dir)) {
+            self::report_export_failure($callback_url, $operation_id, $dir->get_error_message());
+            return;
+        }
+        self::purge_old_exports($dir['path']);
+
+        $work = 'work-' . $type . '-' . wp_generate_password(24, false);
+        if (!wp_mkdir_p($dir['path'] . '/' . $work)) {
+            self::report_export_failure($callback_url, $operation_id, __('Could not create the export folder.', 'payplus-payment-gateway'));
+            return;
         }
 
-        if (!$product) {
-            return new WP_Error(
-                'product_not_found',
-                /* translators: %d: product ID */
-                sprintf(__('Product %d not found.', 'payplus-payment-gateway'), $lookup_id),
-                array('status' => 404)
-            );
+        self::save_export_state($key, array(
+            'operation_id' => (string) $operation_id,
+            'type'         => $type,
+            'callback'     => (string) $callback_url,
+            'work'         => $work,
+            'parts'        => array(),
+            'page'         => 1,
+            'count'        => 0,
+            'skipped'      => 0,
+            'status'       => 'building',
+            'file'         => '',
+            'send_tries'   => 0,
+            'polls'        => 0,
+            'started'      => time(),
+        ));
+        self::enqueue('payplus_syncer_export_batch', array($key));
+        self::enqueue('payplus_syncer_export_watchdog', array($key), self::EXPORT_STALL);
+    }
+
+    public static function job_export_batch($key)
+    {
+        $state = self::get_export_state($key);
+        if (!$state || $state['status'] !== 'building') {
+            return;
+        }
+        $fs  = self::filesystem();
+        $dir = self::export_dir();
+        if (is_wp_error($fs) || is_wp_error($dir)) {
+            self::fail_export($key, $state, is_wp_error($fs) ? $fs->get_error_message() : $dir->get_error_message());
+            return;
         }
 
-        if ($product->is_type('variation')) {
-            $product = wc_get_product($product->get_parent_id());
-            if (!$product) {
-                return new WP_Error(
-                    'parent_not_found',
-                    __('Parent product not found for this variation.', 'payplus-payment-gateway'),
-                    array('status' => 404)
+        $batch   = max(10, (int) apply_filters('payplus_syncer_export_batch_size', self::EXPORT_BATCH));
+        $page    = (int) $state['page'];
+        $lines   = array();
+        $fetched = 0;
+
+        if ($state['type'] === 'categories') {
+            $terms = get_terms(array(
+                'taxonomy'   => 'product_cat',
+                'hide_empty' => false,
+                'orderby'    => 'term_id',
+                'order'      => 'ASC',
+                'number'     => $batch,
+                'offset'     => ($page - 1) * $batch,
+            ));
+            if (is_wp_error($terms)) {
+                self::fail_export($key, $state, $terms->get_error_message());
+                return;
+            }
+            $fetched = count($terms);
+            foreach ($terms as $term) {
+                $cat  = self::build_category($term);
+                $line = $cat ? self::encode_line($cat) : '';
+                if ($line === '') {
+                    $state['skipped']++;
+                    continue;
+                }
+                $lines[] = $line;
+            }
+        } else {
+            $ids = wc_get_products(array(
+                'status'  => array('publish', 'draft', 'pending', 'private'),
+                'limit'   => $batch,
+                'page'    => $page,
+                'orderby' => 'ID',
+                'order'   => 'ASC',
+                'return'  => 'ids',
+            ));
+            $fetched = count($ids);
+            foreach ($ids as $id) {
+                $product = wc_get_product($id);
+                $data    = $product ? self::build_product($product) : null;
+                $line    = $data ? self::encode_line($data) : '';
+                if ($line === '') {
+                    $state['skipped']++;
+                    continue;
+                }
+                $lines[] = $line;
+            }
+        }
+
+        if ($lines) {
+            $part = sprintf('part-%05d.jsonl', $page);
+            if (!$fs->put_contents($dir['path'] . '/' . $state['work'] . '/' . $part, implode("\n", $lines) . "\n", FS_CHMOD_FILE)) {
+                self::fail_export($key, $state, __('Could not write the export file.', 'payplus-payment-gateway'));
+                return;
+            }
+            $state['parts'][] = $part;
+            $state['count']  += count($lines);
+        }
+        $state['page'] = $page + 1;
+
+        self::log('info', sprintf('Export %s %s: batch %d done, %d lines so far, %d skipped.', $state['type'], $state['operation_id'], $page, $state['count'], $state['skipped']));
+
+        if ($fetched === $batch) {
+            self::save_export_state($key, $state);
+            self::enqueue('payplus_syncer_export_batch', array($key));
+            return;
+        }
+        $state['status'] = 'finalizing';
+        self::save_export_state($key, $state);
+        self::enqueue('payplus_syncer_export_finalize', array($key));
+    }
+
+    public static function job_export_finalize($key)
+    {
+        $state = self::get_export_state($key);
+        if (!$state || $state['status'] !== 'finalizing') {
+            return;
+        }
+        $fs  = self::filesystem();
+        $dir = self::export_dir();
+        if (is_wp_error($fs) || is_wp_error($dir)) {
+            self::fail_export($key, $state, is_wp_error($fs) ? $fs->get_error_message() : $dir->get_error_message());
+            return;
+        }
+
+        // Read the parts one by one; only the compressed result is kept in memory.
+        $gzip = function_exists('deflate_init');
+        $ctx  = $gzip ? deflate_init(ZLIB_ENCODING_GZIP) : null;
+        $out  = '';
+        foreach ($state['parts'] as $part) {
+            $chunk = $fs->get_contents($dir['path'] . '/' . $state['work'] . '/' . $part);
+            if ($chunk === false) {
+                self::fail_export($key, $state, __('Could not read the export file.', 'payplus-payment-gateway'));
+                return;
+            }
+            $out .= $gzip ? deflate_add($ctx, $chunk, ZLIB_NO_FLUSH) : $chunk;
+        }
+        if ($gzip) {
+            $out .= deflate_add($ctx, '', ZLIB_FINISH);
+        }
+
+        $name = sprintf('catalog-%s-%s-%s.%s', $state['type'], gmdate('Ymd-His'), wp_generate_password(24, false), $gzip ? 'jsonl.gz' : 'jsonl');
+        if (!$fs->put_contents($dir['path'] . '/' . $name, $out, FS_CHMOD_FILE)) {
+            self::fail_export($key, $state, __('Could not write the export file.', 'payplus-payment-gateway'));
+            return;
+        }
+        unset($out);
+        $fs->delete($dir['path'] . '/' . $state['work'], true);
+
+        $state['file']   = $name;
+        $state['status'] = 'sending';
+        self::save_export_state($key, $state);
+        self::log('info', sprintf('Export %s %s: file ready (%d lines, %d skipped) %s', $state['type'], $state['operation_id'], $state['count'], $state['skipped'], $name));
+
+        self::job_export_send($key);
+    }
+
+    /**
+     * Send the file link to callback_url (retried up to 3 times on network / server errors).
+     */
+    public static function job_export_send($key)
+    {
+        $state = self::get_export_state($key);
+        if (!$state || $state['status'] !== 'sending') {
+            return;
+        }
+        $dir = self::export_dir();
+        if (is_wp_error($dir)) {
+            self::fail_export($key, $state, $dir->get_error_message());
+            return;
+        }
+        $url = $dir['url'] . '/' . $state['file'];
+
+        $state['send_tries']++;
+        $res = self::api_call('POST', $state['callback'], array('operation_id' => $state['operation_id'], 'url' => $url), true);
+        if (self::is_ok($res)) {
+            $state['status'] = 'sent';
+            self::save_export_state($key, $state);
+            self::log('info', 'Export link sent for ' . $state['type'] . ' ' . $state['operation_id'] . ': ' . $url);
+            self::enqueue('payplus_syncer_export_status', array($key), self::STATUS_POLL);
+            return;
+        }
+
+        $code = is_wp_error($res) ? 0 : (int) $res['code'];
+        self::log('error', 'Could not send export link (try ' . $state['send_tries'] . '): ' . self::error_message($res));
+        if (($code === 0 || $code >= 500 || $code === 401) && $state['send_tries'] < 3) {
+            self::save_export_state($key, $state);
+            self::enqueue('payplus_syncer_export_send', array($key), MINUTE_IN_SECONDS);
+            return;
+        }
+        // PayPlus refused the link (expired / closed operation) or kept failing: nothing more to do.
+        self::finish_export($key, $state, 'link not accepted');
+    }
+
+    /**
+     * Follow the import in PayPlus and delete the file once it is done.
+     */
+    public static function job_export_status($key)
+    {
+        $state = self::get_export_state($key);
+        if (!$state || $state['status'] !== 'sent') {
+            return;
+        }
+        $res    = self::api_call('GET', '/bulk-operations/' . rawurlencode($state['operation_id']), null, true);
+        $op     = self::is_ok($res) && is_array($res['json']['data'] ?? null) ? $res['json']['data'] : array();
+        $status = isset($op['status']) ? (string) $op['status'] : '';
+
+        if (in_array($status, array('COMPLETED', 'FAILED', 'EXPIRED'), true)) {
+            $result = isset($op['result']) && is_array($op['result']) ? $op['result'] : array();
+            self::log($status === 'COMPLETED' ? 'info' : 'error', sprintf(
+                'Import %s %s: %s. lines %s, queued %s, invalid %s%s',
+                $state['type'],
+                $state['operation_id'],
+                $status,
+                $result['lines'] ?? '-',
+                $result['queued'] ?? '-',
+                $result['invalid'] ?? '-',
+                !empty($op['error']) ? ', error: ' . (is_string($op['error']) ? $op['error'] : wp_json_encode($op['error'])) : ''
+            ));
+            if (!empty($result['errors'])) {
+                self::log('error', 'Import ' . $state['operation_id'] . ' errors: ' . self::trunc(wp_json_encode($result['errors']), 4000));
+            }
+            self::finish_export($key, $state, strtolower($status));
+            return;
+        }
+
+        $state['polls']++;
+        if ($state['polls'] >= self::STATUS_MAX_POLLS) {
+            self::finish_export($key, $state, 'no final status after ' . $state['polls'] . ' checks');
+            return;
+        }
+        self::save_export_state($key, $state);
+        self::enqueue('payplus_syncer_export_status', array($key), self::STATUS_POLL);
+    }
+
+    /**
+     * Runs every EXPORT_STALL seconds while an export exists. A chain that stopped moving is reported and cleaned up.
+     */
+    public static function job_export_watchdog($key)
+    {
+        $state = self::get_export_state($key);
+        if (!$state) {
+            return;
+        }
+        if ((int) $state['updated'] < time() - self::EXPORT_STALL) {
+            if ($state['status'] === 'sent') {
+                self::finish_export($key, $state, 'status checks stopped');
+            } else {
+                self::fail_export($key, $state, __('The export stopped before it was finished. Please sync again.', 'payplus-payment-gateway'));
+            }
+            return;
+        }
+        self::enqueue('payplus_syncer_export_watchdog', array($key), self::EXPORT_STALL);
+    }
+
+    private static function fail_export($key, $state, $reason)
+    {
+        self::report_export_failure($state['callback'], $state['operation_id'], $reason);
+        self::finish_export($key, $state, 'failed: ' . $reason);
+    }
+
+    /**
+     * Delete the export file, the work folder and the state.
+     */
+    private static function finish_export($key, $state, $reason)
+    {
+        $dir = self::export_dir();
+        $fs  = self::filesystem();
+        if (!is_wp_error($dir) && !is_wp_error($fs)) {
+            if (!empty($state['file']) && $fs->exists($dir['path'] . '/' . $state['file'])) {
+                $fs->delete($dir['path'] . '/' . $state['file']);
+            }
+            if (!empty($state['work']) && $fs->exists($dir['path'] . '/' . $state['work'])) {
+                $fs->delete($dir['path'] . '/' . $state['work'], true);
+            }
+        }
+        delete_option($key);
+        self::log('info', 'Export ' . ($state['type'] ?? '') . ' ' . ($state['operation_id'] ?? '') . ' finished (' . $reason . '), local files deleted.');
+    }
+
+    private static function report_export_failure($callback_url, $operation_id, $reason)
+    {
+        self::log('error', 'Export failed: ' . $reason);
+        self::api_call('POST', $callback_url, array(
+            'operation_id' => $operation_id,
+            'status'       => 'FAILED',
+            'error'        => self::trunc($reason, 250),
+        ), true);
+    }
+
+    /**
+     * One product per line, up to 2 MB per line.
+     */
+    private static function encode_line($data)
+    {
+        $line = wp_json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (!is_string($line)) {
+            return '';
+        }
+        if (strlen($line) > self::MAX_LINE_BYTES) {
+            unset($data['description']);
+            $line = wp_json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if (!is_string($line) || strlen($line) > self::MAX_LINE_BYTES) {
+                return '';
+            }
+        }
+        return $line;
+    }
+
+    /**
+     * Safety net: remove export files and work folders left for more than a day.
+     */
+    private static function purge_old_exports($dir)
+    {
+        $fs = self::filesystem();
+        if (is_wp_error($fs)) {
+            return;
+        }
+        foreach (array_merge((array) glob($dir . '/catalog-*'), (array) glob($dir . '/work-*')) as $path) {
+            if ($path && file_exists($path) && filemtime($path) < time() - DAY_IN_SECONDS) {
+                $fs->delete($path, true);
+            }
+        }
+    }
+
+    public static function job_cleanup_file($name)
+    {
+        $name = sanitize_file_name($name);
+        if (strpos($name, 'catalog-') !== 0) {
+            return;
+        }
+        $upload = wp_upload_dir();
+        $path   = trailingslashit($upload['basedir']) . self::EXPORT_DIR . '/' . $name;
+        if (file_exists($path)) {
+            wp_delete_file($path);
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * Data builders (section 9 of the guide)
+     * ---------------------------------------------------------------- */
+
+    private static function trunc($text, $max)
+    {
+        $text = (string) $text;
+        return function_exists('mb_substr') ? mb_substr($text, 0, $max) : substr($text, 0, $max);
+    }
+
+    private static function clean_text($text, $max)
+    {
+        $text = html_entity_decode(wp_strip_all_tags((string) $text), ENT_QUOTES, 'UTF-8');
+        return self::trunc(trim($text), $max);
+    }
+
+    /**
+     * Image as { url, alt } or null when it breaks the rules (public https, jpg/jpeg/png/gif/webp, <= 2048).
+     */
+    private static function build_image($attachment_id)
+    {
+        $url = wp_get_attachment_url($attachment_id);
+        if (!$url || strlen($url) > 2048 || strpos($url, 'https://') !== 0) {
+            return null;
+        }
+        $path = wp_parse_url($url, PHP_URL_PATH);
+        if (!$path || !preg_match('/\.(jpe?g|png|gif|webp)$/i', $path)) {
+            return null;
+        }
+        $image = array('url' => $url);
+        $alt   = self::clean_text(get_post_meta($attachment_id, '_wp_attachment_image_alt', true), 255);
+        if ($alt !== '') {
+            $image['alt'] = $alt;
+        }
+        return $image;
+    }
+
+    private static function build_category($term)
+    {
+        $name = self::clean_text($term->name, 255);
+        if ($name === '') {
+            return null;
+        }
+        $cat = array('id' => (int) $term->term_id, 'name' => $name);
+        $description = self::clean_text($term->description, 65535);
+        if ($description !== '') {
+            $cat['description'] = $description;
+        }
+        $thumb = (int) get_term_meta($term->term_id, 'thumbnail_id', true);
+        if ($thumb) {
+            $image = self::build_image($thumb);
+            if ($image) {
+                $cat['image'] = $image;
+            }
+        }
+        return $cat;
+    }
+
+    private static function price_for($product, $price, $taxable)
+    {
+        $price = ($price === '' || $price === null) ? 0 : (float) $price;
+        if ($taxable && $price > 0) {
+            $price = (float) wc_get_price_including_tax($product, array('price' => $price));
+        }
+        return round(max(0, $price), 2);
+    }
+
+    /**
+     * One variant (a simple product, or a variation of a variable product).
+     */
+    private static function build_variant($variant_product, $variant_id, $taxable, $with_options, $parent)
+    {
+        $variant = array(
+            'id'    => (int) $variant_id,
+            'price' => self::price_for($variant_product, $variant_product->get_price(), $taxable),
+        );
+
+        $regular = $variant_product->get_regular_price();
+        if ($variant_product->is_on_sale() && $regular !== '' && (float) $regular > 0) {
+            $compare = self::price_for($variant_product, $regular, $taxable);
+            if ($compare > $variant['price']) {
+                $variant['compare_at_price'] = $compare;
+            }
+        }
+
+        $sku = self::trunc($variant_product->get_sku(), 255);
+        if ($sku !== '') {
+            $variant['sku'] = $sku;
+        }
+        if (method_exists($variant_product, 'get_global_unique_id')) {
+            $barcode = self::trunc($variant_product->get_global_unique_id(), 255);
+            if ($barcode !== '') {
+                $variant['barcode'] = $barcode;
+            }
+        }
+
+        if ($variant_product->managing_stock()) {
+            $qty = $variant_product->get_stock_quantity();
+            $variant['inventory_quantity'] = (int) ($qty === null ? 0 : $qty);
+        } elseif ($variant_product->get_stock_status() === 'outofstock') {
+            $variant['inventory_quantity'] = 0;
+        }
+        if ($variant_product->backorders_allowed()) {
+            $variant['continue_selling_out_of_stock'] = true;
+        }
+
+        if ($with_options) {
+            $options = array();
+            foreach ((array) $variant_product->get_attributes() as $taxonomy => $value) {
+                if ($value === '' || $value === null) {
+                    return null; // "Any ..." variation: no fixed option value.
+                }
+                $label = self::clean_text(wc_attribute_label($taxonomy, $parent), 255);
+                if (taxonomy_exists($taxonomy)) {
+                    $term  = get_term_by('slug', $value, $taxonomy);
+                    $value = $term ? $term->name : $value;
+                }
+                $value = self::clean_text($value, 255);
+                if ($label === '' || $value === '') {
+                    return null;
+                }
+                $options[$label] = $value;
+            }
+            if (!$options || count($options) > 10) {
+                return null;
+            }
+            $variant['options'] = $options;
+        }
+
+        $image_id = $variant_product->get_image_id();
+        if ($image_id && $with_options) {
+            $image = self::build_image($image_id);
+            if ($image) {
+                $variant['images'] = array($image);
+            }
+        }
+        return $variant;
+    }
+
+    /**
+     * Whole product object as it is now (never partial).
+     *
+     * @return array|null
+     */
+    public static function build_product($product)
+    {
+        $id   = $product->get_id();
+        $name = self::clean_text($product->get_name(), 255);
+        if ($name === '') {
+            $name = 'Product #' . $id;
+        }
+        $taxable = (bool) $product->is_taxable();
+
+        $data = array(
+            'id'            => (int) $id,
+            'name'          => $name,
+            'active'        => $product->get_status() === 'publish',
+            'taxable'       => $taxable,
+            'currency_code' => strtoupper(get_woocommerce_currency()),
+        );
+
+        $description = self::clean_text($product->get_description() !== '' ? $product->get_description() : $product->get_short_description(), 65535);
+        if ($description !== '') {
+            $data['description'] = $description;
+        }
+
+        // Categories (all of them, so PayPlus can create unknown ones from id + name).
+        $categories = array();
+        $terms      = wp_get_post_terms($id, 'product_cat');
+        if (!is_wp_error($terms)) {
+            foreach ($terms as $term) {
+                $cat_name = self::clean_text($term->name, 255);
+                if ($cat_name !== '' && count($categories) < 250) {
+                    $categories[] = array('id' => (int) $term->term_id, 'name' => $cat_name);
+                }
+            }
+        }
+        $data['categories'] = $categories;
+
+        $tags      = array();
+        $tag_terms = wp_get_post_terms($id, 'product_tag');
+        if (!is_wp_error($tag_terms)) {
+            foreach ($tag_terms as $tag) {
+                $tag_name = self::clean_text($tag->name, 255);
+                if ($tag_name !== '' && count($tags) < 250) {
+                    $tags[] = $tag_name;
+                }
+            }
+        }
+        if ($tags) {
+            $data['tags'] = $tags;
+        }
+
+        $images    = array();
+        $image_ids = array_merge(array($product->get_image_id()), (array) $product->get_gallery_image_ids());
+        foreach ($image_ids as $image_id) {
+            $image = $image_id ? self::build_image($image_id) : null;
+            if ($image && count($images) < 250) {
+                $images[] = $image;
+            }
+        }
+        if ($images) {
+            $data['images'] = $images;
+        }
+
+        // Variants.
+        $variants        = array();
+        $manage_inventory = (bool) $product->managing_stock();
+        if ($product->is_type('variable')) {
+            $seen_values = array();
+            $name_set    = null;
+            foreach ($product->get_children() as $child_id) {
+                if (count($variants) >= 250) {
+                    break;
+                }
+                $child = wc_get_product($child_id);
+                if (!$child || $child->get_status() !== 'publish') {
+                    continue;
+                }
+                $variant = self::build_variant($child, $child_id, $taxable, true, $product);
+                if (!$variant) {
+                    self::log('info', 'Product #' . $id . ': variation #' . $child_id . ' skipped (no fixed option values).');
+                    continue;
+                }
+                $names = array_keys($variant['options']);
+                sort($names);
+                if ($name_set === null) {
+                    $name_set = $names;
+                } elseif ($names !== $name_set) {
+                    self::log('info', 'Product #' . $id . ': variation #' . $child_id . ' skipped (different option names).');
+                    continue;
+                }
+                $combo = md5(wp_json_encode($variant['options']));
+                if (isset($seen_values[$combo])) {
+                    self::log('info', 'Product #' . $id . ': variation #' . $child_id . ' skipped (same option values).');
+                    continue;
+                }
+                $seen_values[$combo] = true;
+                $variants[]          = $variant;
+                $manage_inventory    = $manage_inventory || $child->managing_stock();
+            }
+        }
+
+        if (!$variants) {
+            // Simple product, or a variable product without usable variations: one variant, same id as the product.
+            $variant = self::build_variant($product, $id, $taxable, false, $product);
+            if (!$variant) {
+                return null;
+            }
+            $variants[] = $variant;
+        }
+
+        $data['manage_inventory'] = $manage_inventory;
+        $data['variants']         = $variants;
+        return $data;
+    }
+
+    /* ------------------------------------------------------------------
+     * Catalog events (section 8)
+     * ---------------------------------------------------------------- */
+
+    private static function resolve_parent_id($post_id)
+    {
+        $type = get_post_type($post_id);
+        if ($type === 'product_variation') {
+            return (int) wp_get_post_parent_id($post_id);
+        }
+        return $type === 'product' ? (int) $post_id : 0;
+    }
+
+    private static function register_shutdown()
+    {
+        if (!self::$shutdown_registered) {
+            self::$shutdown_registered = true;
+            add_action('shutdown', [__CLASS__, 'flush_pending'], 20);
+        }
+    }
+
+    public static function on_product_saved($post_id)
+    {
+        $id = self::resolve_parent_id($post_id);
+        if (!$id || self::$skip_stock_sync || isset(self::$pending_deletes[$id])) {
+            return;
+        }
+        if (in_array(get_post_status($id), array('trash', 'auto-draft'), true)) {
+            return;
+        }
+        self::$pending_products[$id] = self::iso_now();
+        self::register_shutdown();
+    }
+
+    public static function on_stock_changed($product)
+    {
+        if (self::$skip_stock_sync || !$product) {
+            return;
+        }
+        self::on_product_saved($product->get_id());
+    }
+
+    public static function on_product_removed($post_id)
+    {
+        $type = get_post_type($post_id);
+        if ($type === 'product_variation') {
+            self::on_product_saved($post_id); // the product loses a variant: whole object again
+            return;
+        }
+        if ($type !== 'product') {
+            return;
+        }
+        unset(self::$pending_products[(int) $post_id]);
+        self::$pending_deletes[(int) $post_id] = self::iso_now();
+        self::register_shutdown();
+    }
+
+    /**
+     * Queue (once per request) the events collected during this request.
+     */
+    public static function flush_pending()
+    {
+        foreach (self::$pending_deletes as $id => $time) {
+            self::enqueue('payplus_syncer_delete_product', array($id, $time));
+        }
+        foreach (self::$pending_products as $id => $time) {
+            self::enqueue('payplus_syncer_send_product', array($id, $time));
+        }
+        self::$pending_deletes  = array();
+        self::$pending_products = array();
+    }
+
+    public static function job_send_product($product_id, $updated_at)
+    {
+        $product = wc_get_product($product_id);
+        if (!$product || $product->get_status() === 'trash') {
+            return;
+        }
+        $data = self::build_product($product);
+        if (!$data) {
+            return;
+        }
+        $res = self::api_call('POST', '/products/update', array('updated_at' => $updated_at, 'product' => $data), true);
+        if (!self::is_ok($res)) {
+            self::log('error', 'Product #' . $product_id . ' event failed: ' . self::error_message($res));
+        }
+    }
+
+    public static function job_delete_product($product_id, $deleted_at)
+    {
+        $res = self::api_call('POST', '/products/delete', array('deleted_at' => $deleted_at, 'id' => (int) $product_id), true);
+        if (!self::is_ok($res)) {
+            self::log('error', 'Product #' . $product_id . ' delete event failed: ' . self::error_message($res));
+        }
+    }
+
+    public static function on_category_saved($term_id)
+    {
+        self::enqueue('payplus_syncer_send_category', array((int) $term_id, self::iso_now()));
+    }
+
+    public static function on_category_deleted($term_id, $tt_id, $deleted_term, $object_ids)
+    {
+        self::enqueue('payplus_syncer_delete_category', array((int) $term_id, self::iso_now()));
+        // Products must stop listing the deleted category: send them again.
+        foreach (array_slice((array) $object_ids, 0, 500) as $object_id) {
+            self::on_product_saved($object_id);
+        }
+    }
+
+    public static function job_send_category($term_id, $updated_at)
+    {
+        $term = get_term($term_id, 'product_cat');
+        if (!$term || is_wp_error($term)) {
+            return;
+        }
+        $cat = self::build_category($term);
+        if (!$cat) {
+            return;
+        }
+        $res = self::api_call('POST', '/categories/update', array('updated_at' => $updated_at, 'category' => $cat), true);
+        if (!self::is_ok($res)) {
+            self::log('error', 'Category #' . $term_id . ' event failed: ' . self::error_message($res));
+        }
+    }
+
+    public static function job_delete_category($term_id, $deleted_at)
+    {
+        $res = self::api_call('POST', '/categories/delete', array('deleted_at' => $deleted_at, 'id' => (int) $term_id), true);
+        if (!self::is_ok($res)) {
+            self::log('error', 'Category #' . $term_id . ' delete event failed: ' . self::error_message($res));
+        }
+    }
+
+    /**
+     * Initial load: send every category, then every product, as catalog events (batched).
+     */
+    public static function job_sync_all($page)
+    {
+        $page = max(1, (int) $page);
+        if ($page === 1) {
+            $terms = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false, 'fields' => 'ids'));
+            foreach ((array) $terms as $term_id) {
+                self::enqueue('payplus_syncer_send_category', array((int) $term_id, self::iso_now()));
+            }
+        }
+        $ids = wc_get_products(array(
+            'status'  => array('publish', 'draft', 'pending', 'private'),
+            'limit'   => 100,
+            'page'    => $page,
+            'orderby' => 'ID',
+            'order'   => 'ASC',
+            'return'  => 'ids',
+        ));
+        foreach ($ids as $id) {
+            self::enqueue('payplus_syncer_send_product', array((int) $id, self::iso_now()));
+        }
+        if (count($ids) === 100) {
+            self::enqueue('payplus_syncer_sync_all_job', array($page + 1));
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * Admin AJAX (connect / disconnect / settings)
+     * ---------------------------------------------------------------- */
+
+    private static function ajax_guard()
+    {
+        check_ajax_referer('payplus_product_sync', 'nonce');
+        if (!current_user_can('manage_woocommerce')) {
+            wp_send_json_error(array('message' => __('Insufficient permissions', 'payplus-payment-gateway')));
+        }
+    }
+
+    public static function ajax_save_settings()
+    {
+        check_ajax_referer('payplus_product_sync', 'nonce');
+        if (!current_user_can('manage_woocommerce')) {
+            wp_send_json_error(array('message' => __('Insufficient permissions', 'payplus-payment-gateway')));
+        }
+
+        $app_key  = isset($_POST['app_key']) ? sanitize_text_field(wp_unslash($_POST['app_key'])) : '';
+        $secret   = isset($_POST['app_secret']) ? sanitize_text_field(wp_unslash($_POST['app_secret'])) : '';
+
+        $webhooks = isset($_POST['app_webhooks']) ? array_map('sanitize_text_field', (array) wp_unslash($_POST['app_webhooks'])) : array();
+        $webhooks = array_values(array_intersect(array_keys(self::app_webhook_actions()), $webhooks));
+
+        self::update_secret_option('payplus_syncer_app_key', $app_key);
+        if ($secret !== '') { // blank keeps the stored secret
+            self::update_secret_option('payplus_syncer_app_secret', self::encrypt($secret));
+        }
+        self::update_secret_option('payplus_syncer_app_webhooks', $webhooks);
+
+        if (!self::is_installed()) {
+            wp_send_json_success(array('message' => __('Settings saved. Webhooks are registered when you connect.', 'payplus-payment-gateway')));
+        }
+
+        $hooks = self::sync_app_webhooks($webhooks);
+        if ($hooks['errors']) {
+            self::log('error', 'App webhooks: ' . implode(' | ', $hooks['errors']));
+            wp_send_json_error(array(
+                'message' => __('Settings saved, but some webhooks failed: ', 'payplus-payment-gateway') . implode(' | ', $hooks['errors']),
+                'steps'   => $hooks['steps'],
+            ));
+        }
+        wp_send_json_success(array('message' => __('Settings saved.', 'payplus-payment-gateway'), 'steps' => $hooks['steps']));
+    }
+
+    /**
+     * Public URL that PayPlus calls for a merchant import route. Must be https and public.
+     */
+    private static function route_url($type)
+    {
+        $url = rest_url(self::REST_NAMESPACE . '/syncer/export/' . $type);
+        /**
+         * Filter the public URL registered with PayPlus for the BULK_PRODUCTS / BULK_CATEGORIES routes.
+         * Useful when testing behind a tunnel, because local / private addresses are not accepted.
+         */
+        return (string) apply_filters('payplus_syncer_webhook_url', $url, $type);
+    }
+
+    private static function validate_public_url($url)
+    {
+        $parts = wp_parse_url($url);
+        $host  = $parts['host'] ?? '';
+        if (!$host || ($parts['scheme'] ?? '') !== 'https' || strlen($url) > 255) {
+            return new WP_Error('payplus_syncer_url', sprintf(
+                /* translators: %s: URL */
+                __('PayPlus needs a public https:// URL of at most 255 characters. Current: %s', 'payplus-payment-gateway'),
+                $url
+            ));
+        }
+        $private = in_array($host, array('localhost'), true)
+            || preg_match('/\.(test|local|localhost|invalid|example)$/i', $host)
+            || (filter_var($host, FILTER_VALIDATE_IP) && !filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE));
+        if ($private) {
+            return new WP_Error('payplus_syncer_url', sprintf(
+                /* translators: %s: host name */
+                __('PayPlus cannot reach %s (private / local address). Use a public site or a tunnel, see the payplus_syncer_webhook_url filter.', 'payplus-payment-gateway'),
+                $host
+            ));
+        }
+        return true;
+    }
+
+    /**
+     * App webhooks the store owner can choose (section 5). They belong to the app, not to the merchant.
+     *
+     * @return array<string,string> action => label
+     */
+    private static function app_webhook_actions()
+    {
+        return array(
+            'INVENTORY'   => __('Stock changes (INVENTORY) - applied to WooCommerce stock', 'payplus-payment-gateway'),
+            'ORDER'       => __('Paid and refunded orders (ORDER) - logged only', 'payplus-payment-gateway'),
+            'TRANSACTION' => __('Transactions (TRANSACTION) - logged only', 'payplus-payment-gateway'),
+        );
+    }
+
+    /**
+     * @return string[]
+     */
+    private static function get_selected_app_webhooks()
+    {
+        $selected = (array) get_option('payplus_syncer_app_webhooks', array());
+        return array_values(array_intersect(array_keys(self::app_webhook_actions()), $selected));
+    }
+
+    private static function events_url()
+    {
+        return (string) apply_filters('payplus_syncer_webhook_url', rest_url(self::REST_NAMESPACE . '/syncer/events'), 'events');
+    }
+
+    /**
+     * GET /webhooks. Without a token: the app webhooks. With a token: also the merchant's import routes.
+     *
+     * @return array|WP_Error list of { uuid, webhook_url, webhook_action }
+     */
+    private static function list_webhooks($with_token)
+    {
+        $list = self::api_call('GET', '/webhooks', null, $with_token);
+        if (!self::is_ok($list)) {
+            return new WP_Error('payplus_syncer_route', self::error_message($list));
+        }
+        $items = $list['json']['data'] ?? array();
+        if (isset($items['webhooks']) && is_array($items['webhooks'])) {
+            $items = $items['webhooks'];
+        }
+        return array_values(array_filter((array) $items, 'is_array'));
+    }
+
+    /**
+     * Register (or move) one webhook. Merchant import routes use the token, app webhooks don't.
+     */
+    private static function register_webhook($action, $url, $with_token)
+    {
+        $res = self::api_call('POST', '/webhooks', array('webhook_url' => $url, 'webhook_action' => $action), $with_token);
+        if (self::is_ok($res)) {
+            return true;
+        }
+        $desc = is_array($res) && is_array($res['json']) ? ($res['json']['results']['description'] ?? '') : '';
+        if ($desc !== 'WEBHOOK_ALREADY_EXISTS') {
+            return new WP_Error('payplus_syncer_route', $action . ': ' . self::error_message($res));
+        }
+
+        // Already there: find it and move it to this URL.
+        $items = self::list_webhooks($with_token);
+        if (is_wp_error($items)) {
+            return new WP_Error('payplus_syncer_route', $action . ': ' . $items->get_error_message());
+        }
+        foreach ($items as $item) {
+            if (($item['webhook_action'] ?? '') === $action && !empty($item['uuid'])) {
+                if (($item['webhook_url'] ?? '') === $url) {
+                    return true;
+                }
+                self::log('info', 'Webhook ' . $action . ' moved from ' . ($item['webhook_url'] ?? '') . ' to ' . $url);
+                $put = self::api_call('PUT', '/webhooks/' . rawurlencode($item['uuid']), array('webhook_url' => $url), $with_token);
+                return self::is_ok($put) ? true : new WP_Error('payplus_syncer_route', $action . ': ' . self::error_message($put));
+            }
+        }
+        return new WP_Error('payplus_syncer_route', $action . ': ' . self::error_message($res));
+    }
+
+    /**
+     * Register the app webhooks the store owner selected, and delete unselected ones that point at this store.
+     * Webhooks of other URLs are never deleted.
+     *
+     * @param string[]|null $selected Actions to keep; null = none (used on disconnect).
+     * @return array{steps:string[],errors:string[]}
+     */
+    private static function sync_app_webhooks($selected)
+    {
+        $out      = array('steps' => array(), 'errors' => array());
+        $selected = (array) $selected;
+        $url      = self::events_url();
+
+        if ($selected) {
+            $valid = self::validate_public_url($url);
+            if (is_wp_error($valid)) {
+                $out['errors'][] = $valid->get_error_message();
+                return $out;
+            }
+        }
+
+        foreach ($selected as $action) {
+            $ok = self::register_webhook($action, $url, false);
+            if (is_wp_error($ok)) {
+                $out['errors'][] = $ok->get_error_message();
+            } else {
+                $out['steps'][] = sprintf(
+                    /* translators: 1: webhook action, 2: URL */
+                    __('Webhook %1$s registered: %2$s', 'payplus-payment-gateway'),
+                    $action,
+                    $url
                 );
             }
         }
 
-        $options = get_option('woocommerce_payplus-payment-gateway_settings');
-        $testMode = isset($options['api_test_mode']) && $options['api_test_mode'] === 'yes';
-        $pageUid  = $testMode
-            ? (isset($options['dev_payment_page_id']) ? $options['dev_payment_page_id'] : '')
-            : (isset($options['payment_page_id']) ? $options['payment_page_id'] : '');
-
-        $company = array(
-            'id' => self::get_site_uid(),
-        );
-
-        $commerce_data = self::transform_to_commerce_format($product, $company);
-
-        return new WP_REST_Response(array(
-            'payment_page_uid' => $pageUid,
-            'products'         => array($commerce_data),
-        ), 200);
-    }
-
-    /**
-     * REST callback — returns products in PayPlus Commerce Format with pagination.
-     */
-    public static function rest_get_products(WP_REST_Request $request)
-    {
-        $page     = $request->get_param('page');
-        $per_page = $request->get_param('per_page');
-        $offset   = ($page - 1) * $per_page;
-
-        $total_products = self::get_products_count();
-        $total_pages    = max(1, intval(ceil($total_products / $per_page)));
-        $products       = self::get_commerce_format_data($offset, $per_page);
-
-        return new WP_REST_Response([
-            'page'           => $page,
-            'per_page'       => $per_page,
-            'total_products' => $total_products,
-            'total_pages'    => $total_pages,
-            'products_count' => count($products),
-            'products'       => $products,
-        ], 200);
-    }
-
-    /**
-     * REST callback — builds a full JSON file of all products in Commerce Format
-     * and returns a download URL.
-     */
-    public static function rest_export_products(WP_REST_Request $request)
-    {
-        $upload_dir = wp_upload_dir();
-        $export_dir = trailingslashit($upload_dir['basedir']) . 'payplus-exports';
-
-        if (!file_exists($export_dir)) {
-            wp_mkdir_p($export_dir);
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-            @file_put_contents($export_dir . '/.htaccess', "Options -Indexes\n");
+        $unselected = array_diff(array_keys(self::app_webhook_actions()), $selected);
+        if (!$unselected) {
+            return $out;
         }
-
-        $job_id = wp_generate_password(16, false);
-
-        wp_schedule_single_event(time(), 'payplus_run_export_job', array($job_id));
-        spawn_cron();
-
-        return new WP_REST_Response(array(
-            'status'  => 'processing',
-            'job_id'  => $job_id,
-            'message' => __('Export started in background. Results will be posted to the gateway when complete.', 'payplus-payment-gateway'),
-        ), 202);
-    }
-
-    /**
-     * Background cron handler — runs the actual export and POSTs result to gateway.
-     *
-     * @param string $job_id Unique job identifier.
-     */
-    public static function run_export_job($job_id)
-    {
-        $logger = wc_get_logger();
-        $logCtx = array('source' => 'payplus-product-syncer');
-        $logger->info('Export job started — job_id: ' . $job_id, $logCtx);
-
-        $upload_dir = wp_upload_dir();
-        $export_dir = trailingslashit($upload_dir['basedir']) . 'payplus-exports';
-
-        if (!file_exists($export_dir)) {
-            wp_mkdir_p($export_dir);
+        $items = self::list_webhooks(false);
+        if (is_wp_error($items)) {
+            $out['errors'][] = $items->get_error_message();
+            return $out;
         }
-
-        $total_products = self::get_products_count();
-        $batch_size     = 50;
-        $all_products   = array();
-        $offset         = 0;
-
-        while ($offset < $total_products) {
-            $batch = self::get_commerce_format_data($offset, $batch_size);
-            $all_products = array_merge($all_products, $batch);
-            $offset += $batch_size;
-        }
-
-        $filename = 'payplus-products-' . gmdate('Y-m-d-His') . '-' . $job_id . '.json';
-        $filepath = trailingslashit($export_dir) . $filename;
-
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-        $written = file_put_contents(
-            $filepath,
-            wp_json_encode($all_products, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
-        );
-
-        if ($written === false) {
-            $logger->error('Export job failed — could not write file: ' . $filepath, $logCtx);
-            return;
-        }
-
-        $download_url = trailingslashit($upload_dir['baseurl']) . 'payplus-exports/' . $filename;
-
-        $logger->info(sprintf('Export job complete — %d products, file: %s', count($all_products), $filename), $logCtx);
-
-        $options   = get_option('woocommerce_payplus-payment-gateway_settings');
-        $testMode  = isset($options['api_test_mode']) && $options['api_test_mode'] === 'yes';
-        $apiKey    = $testMode ? (isset($options['dev_api_key']) ? $options['dev_api_key'] : '') : (isset($options['api_key']) ? $options['api_key'] : '');
-        $secretKey = $testMode ? (isset($options['dev_secret_key']) ? $options['dev_secret_key'] : '') : (isset($options['secret_key']) ? $options['secret_key'] : '');
-        $pageUid   = $testMode
-            ? (isset($options['dev_payment_page_id']) ? $options['dev_payment_page_id'] : '')
-            : (isset($options['payment_page_id']) ? $options['payment_page_id'] : '');
-
-        $payload = array(
-            'payment_page_uid' => $pageUid,
-            'job_id'           => $job_id,
-            'total_products'   => count($all_products),
-            'file'             => $filename,
-            'download_url'     => $download_url,
-            'generated_at'     => gmdate('Y-m-d\TH:i:s\Z'),
-        );
-
-        $url  = 'https://eg.invoiceplus.co.il/v1/wc-hooks/bulk-operation/products';
-        $args = array(
-            'body'    => wp_json_encode($payload, JSON_UNESCAPED_UNICODE),
-            'timeout' => 30,
-            'headers' => array(
-                'domain'        => home_url(),
-                'Content-Type'  => 'application/json',
-                'Authorization' => '{"api_key":"' . $apiKey . '","secret_key":"' . $secretKey . '"}',
-            ),
-        );
-
-        $response = wp_remote_post($url, $args);
-
-        if (is_wp_error($response)) {
-            $logger->error('Export job — gateway POST failed: ' . $response->get_error_message(), $logCtx);
-        } else {
-            $code = wp_remote_retrieve_response_code($response);
-            $logger->info('Export job — gateway POST response HTTP ' . $code, $logCtx);
-        }
-    }
-
-    /**
-     * REST callback — deletes a previously exported JSON file.
-     */
-    public static function rest_delete_export(WP_REST_Request $request)
-    {
-        $filename = $request->get_param('file');
-
-        if (!preg_match('/^payplus-products-.*\.json$/', $filename)) {
-            return new WP_Error(
-                'invalid_filename',
-                __('Invalid export filename.', 'payplus-payment-gateway'),
-                ['status' => 400]
-            );
-        }
-
-        $upload_dir = wp_upload_dir();
-        $filepath   = trailingslashit($upload_dir['basedir']) . 'payplus-exports/' . $filename;
-
-        if (!file_exists($filepath)) {
-            return new WP_Error(
-                'file_not_found',
-                __('Export file not found.', 'payplus-payment-gateway'),
-                ['status' => 404]
-            );
-        }
-
-        wp_delete_file($filepath);
-        if (file_exists($filepath)) {
-            return new WP_Error(
-                'delete_failed',
-                __('Failed to delete export file.', 'payplus-payment-gateway'),
-                ['status' => 500]
-            );
-        }
-
-        return new WP_REST_Response([
-            'deleted' => true,
-            'file'    => $filename,
-        ], 200);
-    }
-
-    /**
-     * REST callback — update inventory for a single product.
-     * Body: { "product_id": 123, "stock_quantity": 10 }
-     */
-    public static function rest_update_inventory(WP_REST_Request $request)
-    {
-        $body       = $request->get_json_params();
-        $product_id = isset($body['product_id']) ? absint($body['product_id']) : 0;
-        $delta      = isset($body['delta']) ? intval($body['delta']) : null;
-        $timestamp  = isset($body['timestamp']) ? sanitize_text_field($body['timestamp']) : '';
-
-        if (!$product_id || $delta === null || $delta === 0 || $timestamp === '') {
-            return new WP_Error(
-                'missing_params',
-                __('product_id, a non-zero delta, and timestamp are required.', 'payplus-payment-gateway'),
-                ['status' => 400]
-            );
-        }
-
-        $result = self::apply_stock_update($product_id, $delta, $timestamp);
-
-        if (is_wp_error($result)) {
-            return $result;
-        }
-
-        return new WP_REST_Response($result, 200);
-    }
-
-    /**
-     * REST callback — bulk update inventory for multiple products.
-     * Body: { "products": [ { "product_id": 123, "delta": -2, "timestamp": "..." }, ... ] }
-     */
-    public static function rest_update_inventory_bulk(WP_REST_Request $request)
-    {
-        $body     = $request->get_json_params();
-        $products = isset($body['products']) && is_array($body['products']) ? $body['products'] : [];
-
-        if (empty($products)) {
-            return new WP_Error(
-                'missing_params',
-                __('products array is required and must not be empty.', 'payplus-payment-gateway'),
-                ['status' => 400]
-            );
-        }
-
-        $results  = [];
-        $success  = 0;
-        $failed   = 0;
-
-        foreach ($products as $item) {
-            $product_id = isset($item['product_id']) ? absint($item['product_id']) : 0;
-            $delta      = isset($item['delta']) ? intval($item['delta']) : null;
-            $timestamp  = isset($item['timestamp']) ? sanitize_text_field($item['timestamp']) : '';
-
-            if (!$product_id || $delta === null || $delta === 0 || $timestamp === '') {
-                $failed++;
-                $results[] = [
-                    'product_id' => $product_id,
-                    'success'    => false,
-                    'error'      => __('product_id, a non-zero delta, and timestamp are required.', 'payplus-payment-gateway'),
-                ];
+        foreach ($items as $item) {
+            $action = $item['webhook_action'] ?? '';
+            if (!in_array($action, $unselected, true) || ($item['webhook_url'] ?? '') !== $url || empty($item['uuid'])) {
                 continue;
             }
-
-            $result = self::apply_stock_update($product_id, $delta, $timestamp);
-
-            if (is_wp_error($result)) {
-                $failed++;
-                $results[] = [
-                    'product_id' => $product_id,
-                    'success'    => false,
-                    'error'      => $result->get_error_message(),
-                ];
+            $del = self::api_call('DELETE', '/webhooks/' . rawurlencode($item['uuid']), null, false);
+            if (self::is_ok($del)) {
+                /* translators: %s: webhook action */
+                $out['steps'][] = sprintf(__('Webhook %s removed.', 'payplus-payment-gateway'), $action);
             } else {
-                $success++;
-                $results[] = $result;
+                $out['errors'][] = $action . ': ' . self::error_message($del);
             }
         }
-
-        return new WP_REST_Response([
-            'total'   => count($products),
-            'success' => $success,
-            'failed'  => $failed,
-            'results' => $results,
-        ], 200);
+        return $out;
     }
 
-    /**
-     * Apply a stock delta to a single WooCommerce product or variation.
-     * Uses a transient to prevent the same timestamp from being applied twice.
-     *
-     * @param int    $product_id
-     * @param int    $delta
-     * @param string $timestamp  Unique identifier from PayPlus for idempotency.
-     * @return array|WP_Error
-     */
-    private static function apply_stock_update($product_id, $delta, $timestamp)
+    public static function ajax_connect()
     {
-        $transient_key = 'payplus_inv_' . $product_id . '_' . md5($timestamp);
+        self::ajax_guard();
 
-        $cached = get_transient($transient_key);
-        if ($cached !== false) {
-            $cached['skipped'] = true;
-            return $cached;
+        if (!self::has_app_config()) {
+            wp_send_json_error(array('message' => self::missing_config_message()));
         }
 
-        $product = wc_get_product($product_id);
+        $steps = array();
 
-        if (!$product) {
-            return new WP_Error(
-                'product_not_found',
-                /* translators: %d: product ID */
-                sprintf(__('Product %d not found.', 'payplus-payment-gateway'), $product_id),
-                ['status' => 404]
-            );
+        // 1. Log in with the plugin's PayPlus API key + secret key (current mode) to get the merchant token.
+        delete_option('payplus_syncer_tokens');
+        $logged = self::login();
+        if (is_wp_error($logged)) {
+            wp_send_json_error(array('message' => $logged->get_error_message(), 'steps' => $steps));
         }
-
-        $previous_qty = $product->get_stock_quantity();
-        $previous_qty = $previous_qty !== null ? intval($previous_qty) : 0;
-
-        $operation = $delta > 0 ? 'increase' : 'decrease';
-        $abs_delta = absint($delta);
-
-        self::$skip_stock_sync = true;
-        wc_update_product_stock($product, $abs_delta, $operation);
-
-        $new_qty    = $previous_qty + $delta;
-        $new_status = $new_qty > 0 ? 'instock' : 'outofstock';
-        $product->set_stock_status($new_status);
-        $product->save();
-        self::$skip_stock_sync = false;
-
-        $logger = wc_get_logger();
-        $logger->info(
-            sprintf('Inventory update — Product #%d: %d %+d → %d (status: %s)', $product_id, $previous_qty, $delta, $new_qty, $new_status),
-            ['source' => 'payplus-product-syncer']
+        $steps[] = sprintf(
+            /* translators: %s: URL */
+            __('Login: OK (%s)', 'payplus-payment-gateway'),
+            self::get_identity_url() . '/login'
         );
 
-        $result = [
-            'product_id'     => $product_id,
-            'success'        => true,
-            'name'           => $product->get_name(),
-            'sku'            => $product->get_sku() ?: null,
-            'previous_stock' => $previous_qty,
-            'delta'          => $delta,
-            'new_stock'      => $new_qty,
-            'stock_status'   => $new_status,
-        ];
-
-        set_transient($transient_key, $result, DAY_IN_SECONDS);
-
-        return $result;
-    }
-
-    /**
-     * AJAX handler to get products JSON
-     *
-     * @return void
-     */
-    public static function ajax_get_products_json()
-    {
-        check_ajax_referer('payplus_product_sync', 'nonce');
-
-        if (!current_user_can('manage_woocommerce')) {
-            wp_send_json_error(['message' => __('Insufficient permissions', 'payplus-payment-gateway')]);
+        // 2. Install the app for the merchant, with the token from step 1.
+        $res  = self::api_call('POST', '/install', null, true);
+        $data = self::is_ok($res) && is_array($res['json']['data'] ?? null) ? $res['json']['data'] : array();
+        if (empty($data['company_uuid'])) {
+            wp_send_json_error(array('message' => __('Install failed: ', 'payplus-payment-gateway') . self::error_message($res), 'steps' => $steps));
         }
-
-        $offset = isset($_POST['offset']) ? intval($_POST['offset']) : 0;
-        $limit = isset($_POST['limit']) ? intval($_POST['limit']) : 50;
-        $format = isset($_POST['format']) ? sanitize_text_field(wp_unslash($_POST['format'])) : 'woocommerce';
-        $limit = max(10, min(200, $limit)); // Clamp between 10-200
-
-        if ($format === 'commerce') {
-            $products_data = self::get_commerce_format_data($offset, $limit);
-        } else {
-            $products_data = self::get_all_products_data($offset, $limit);
+        self::update_secret_option('payplus_syncer_company_uuid', sanitize_text_field($data['company_uuid']));
+        if (!empty($data['installation_uuid'])) {
+            self::update_secret_option('payplus_syncer_installation_uuid', sanitize_text_field($data['installation_uuid']));
         }
-        
-        $total_products = self::get_products_count();
-        $processed = min($offset + $limit, $total_products);
+        self::update_secret_option('payplus_syncer_installed', 'yes');
+        $steps[] = sprintf(
+            /* translators: 1: URL, 2: company uuid */
+            __('Install: OK (%1$s) company %2$s', 'payplus-payment-gateway'),
+            self::get_base_url() . self::API_PATH . '/install',
+            $data['company_uuid']
+        );
 
-        wp_send_json_success([
-            'products' => $products_data,
-            'total' => $total_products,
-            'offset' => $offset,
-            'limit' => $limit,
-            'processed' => $processed,
-            'has_more' => $processed < $total_products,
-        ]);
-    }
-
-    /**
-     * AJAX handler to send Commerce JSON to the PayPlus gateway endpoint.
-     */
-    public static function ajax_send_products_to_gateway()
-    {
-        check_ajax_referer('payplus_product_sync', 'nonce');
-
-        if (!current_user_can('manage_woocommerce')) {
-            wp_send_json_error(['message' => __('Insufficient permissions', 'payplus-payment-gateway')]);
-        }
-
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON payload validated by json_decode below.
-        $raw = isset($_POST['products_json']) ? wp_unslash($_POST['products_json']) : '';
-        $products = json_decode($raw, true);
-        if (!is_array($products)) {
-            wp_send_json_error(['message' => __('Invalid JSON data', 'payplus-payment-gateway')]);
-        }
-
-        $options  = get_option('woocommerce_payplus-payment-gateway_settings');
-        $testMode = boolval($options['api_test_mode'] === 'yes');
-        $apiKey    = $testMode ? $options['dev_api_key'] : $options['api_key'];
-        $secretKey = $testMode ? $options['dev_secret_key'] : $options['secret_key'];
-        $pageUid   = $testMode
-            ? ($options['dev_payment_page_id'] ?? '')
-            : ($options['payment_page_id'] ?? '');
-
-        $payload = [
-            'payment_page_uid' => $pageUid,
-            'products'         => $products,
-        ];
-
-        $userAgent = isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '';
-        $args = [
-            'body'        => wp_json_encode($payload, JSON_UNESCAPED_UNICODE),
-            'timeout'     => 60,
-            'headers'     => [
-                'domain'        => home_url(),
-                'User-Agent'    => "WordPress $userAgent",
-                'Content-Type'  => 'application/json',
-                'Authorization' => '{"api_key":"' . $apiKey . '","secret_key":"' . $secretKey . '"}',
-            ],
-        ];
-
-        $url = 'https://eg.invoiceplus.co.il/v1/wc-hooks/products/create';
-
-        $logger = wc_get_logger();
-        $logCtx = ['source' => 'payplus-product-syncer'];
-        $logger->info('Send to PayPlus — URL: ' . $url, $logCtx);
-        $logger->info('Send to PayPlus — payment_page_uid: ' . $pageUid, $logCtx);
-        $logger->info('Send to PayPlus — test mode: ' . ($testMode ? 'yes' : 'no'), $logCtx);
-        $logger->info('Send to PayPlus — products count: ' . count($products), $logCtx);
-        $logger->info('Send to PayPlus — payload (first 2000 chars): ' . substr(wp_json_encode($payload, JSON_UNESCAPED_UNICODE), 0, 2000), $logCtx);
-
-        $response = wp_remote_post($url, $args);
-
-        if (is_wp_error($response)) {
-            $logger->error('Send to PayPlus — WP Error: ' . $response->get_error_message(), $logCtx);
-            wp_send_json_error(['message' => $response->get_error_message()]);
-        }
-
-        $code = wp_remote_retrieve_response_code($response);
-        $body = wp_remote_retrieve_body($response);
-        $logger->info('Send to PayPlus — Response HTTP ' . $code . ': ' . substr($body, 0, 2000), $logCtx);
-
-        wp_send_json_success([
-            'status_code' => $code,
-            'response'    => json_decode($body, true) ?: $body,
-        ]);
-    }
-
-    /**
-     * AJAX handler — request app-install URL from PayPlus and return redirect URL.
-     */
-    public static function ajax_activate_product_syncer()
-    {
-        check_ajax_referer('payplus_product_sync', 'nonce');
-
-        if (!current_user_can('manage_woocommerce')) {
-            wp_send_json_error(array('message' => __('Insufficient permissions', 'payplus-payment-gateway')));
-        }
-
-        try {
-            $options   = get_option('woocommerce_payplus-payment-gateway_settings');
-            $testMode  = isset($options['api_test_mode']) && $options['api_test_mode'] === 'yes';
-            $apiKey    = $testMode ? (isset($options['dev_api_key']) ? $options['dev_api_key'] : '') : (isset($options['api_key']) ? $options['api_key'] : '');
-            $secretKey = $testMode ? (isset($options['dev_secret_key']) ? $options['dev_secret_key'] : '') : (isset($options['secret_key']) ? $options['secret_key'] : '');
-
-            // Derive the store base URL from rest_url() so it works even when
-            // WordPress is installed in a subdirectory (e.g. /wp/).
-            // rest_url() returns the correct public REST base; we strip the
-            // prefix to get the URL that PayPlus should use as callback root.
-            $rest_prefix = rest_get_url_prefix(); // usually "wp-json"
-            $full_rest   = rest_url('/');          // e.g. https://example.com/wp-json/
-            $storeUrl    = preg_replace('#' . preg_quote($rest_prefix, '#') . '/?$#', '', $full_rest);
-
-            $userAgent = isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '';
-            $url = add_query_arg('store_url', rawurlencode($storeUrl), 'https://eg.invoiceplus.co.il/v1/api/wc-app/app-install');
-
-            $headers_arr = array(
-                'domain'        => home_url(),
-                'User-Agent'    => 'WordPress ' . $userAgent,
-                'Content-Type'  => 'application/json',
-                'Authorization' => '{"api_key":"' . $apiKey . '","secret_key":"' . $secretKey . '"}',
-            );
-
-            $args = array(
-                'timeout' => 60,
-                'headers' => $headers_arr,
-            );
-
-            $request_debug = array(
-                'method'  => 'GET',
-                'url'     => $url,
-                'headers' => $headers_arr,
-            );
-
-            $logger = wc_get_logger();
-            $logCtx = array('source' => 'payplus-product-syncer');
-            $logger->info('App Install — Request URL: ' . $url, $logCtx);
-            $logger->info('App Install — store_url (sent): ' . $storeUrl . ' | site_url: ' . site_url('/') . ' | home_url: ' . home_url('/') . ' | test_mode: ' . ($testMode ? 'yes' : 'no'), $logCtx);
-            $logger->info('App Install — Callback endpoint that PayPlus should call: ' . rest_url('payplus/v1/products/activated'), $logCtx);
-            $logger->info('App Install — Current token before activation: ' . (get_option('payplus_product_syncer_token', '') ? 'exists' : 'empty'), $logCtx);
-
-            $response = wp_remote_get($url, $args);
-
-            if (is_wp_error($response)) {
-                $logger->error('App Install — WP Error: ' . $response->get_error_message(), $logCtx);
-                wp_send_json_error(array(
-                    'message' => $response->get_error_message(),
-                    'request' => $request_debug,
-                ));
+        // 3. Register the merchant's import routes (hooks), with the same token.
+        foreach (array('BULK_CATEGORIES' => 'categories', 'BULK_PRODUCTS' => 'products') as $action => $type) {
+            $url   = self::route_url($type);
+            $valid = self::validate_public_url($url);
+            if (is_wp_error($valid)) {
+                wp_send_json_error(array('message' => $valid->get_error_message(), 'steps' => $steps));
             }
-
-            $code = wp_remote_retrieve_response_code($response);
-            $body = wp_remote_retrieve_body($response);
-            $data = json_decode($body, true);
-
-            $response_headers = array();
-            try {
-                $raw_headers = wp_remote_retrieve_headers($response);
-                if (is_object($raw_headers) && method_exists($raw_headers, 'getAll')) {
-                    $response_headers = $raw_headers->getAll();
-                } elseif ($raw_headers instanceof \ArrayIterator || $raw_headers instanceof \IteratorAggregate) {
-                    $response_headers = iterator_to_array($raw_headers);
-                } elseif (is_array($raw_headers)) {
-                    $response_headers = $raw_headers;
-                }
-            } catch (\Exception $e) {
-                $response_headers = array('_error' => 'Could not parse headers');
+            $ok = self::register_webhook($action, $url, true);
+            if (is_wp_error($ok)) {
+                wp_send_json_error(array('message' => __('Import route failed: ', 'payplus-payment-gateway') . $ok->get_error_message(), 'steps' => $steps));
             }
-
-            $logger->info('App Install — Response HTTP ' . $code . ': ' . substr($body, 0, 2000), $logCtx);
-
-            $result = array(
-                'status_code'      => $code,
-                'response'         => $data ? $data : $body,
-                'response_headers' => $response_headers,
-                'request'          => $request_debug,
+            $steps[] = sprintf(
+                /* translators: 1: route name, 2: URL */
+                __('Import route %1$s registered: %2$s', 'payplus-payment-gateway'),
+                $action,
+                $url
             );
-
-            if ($code >= 200 && $code < 300) {
-                wp_send_json_success($result);
-            } else {
-                $result['message'] = is_array($data) && !empty($data['message']) ? $data['message'] : __('Activation failed.', 'payplus-payment-gateway');
-                wp_send_json_error($result);
-            }
-        } catch (\Exception $e) {
-            wp_send_json_error(array('message' => 'PHP Exception: ' . $e->getMessage()));
-        } catch (\Error $e) {
-            wp_send_json_error(array('message' => 'PHP Error: ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine()));
         }
+
+        // 4. App webhooks the store owner selected (no merchant token).
+        $hooks = self::sync_app_webhooks(self::get_selected_app_webhooks());
+        $steps = array_merge($steps, $hooks['steps']);
+
+        self::log('info', 'Connected. Company ' . get_option('payplus_syncer_company_uuid'));
+        if ($hooks['errors']) {
+            self::log('error', 'App webhooks: ' . implode(' | ', $hooks['errors']));
+            wp_send_json_success(array(
+                'message' => __('Connected, but some webhooks failed: ', 'payplus-payment-gateway') . implode(' | ', $hooks['errors']),
+                'steps'   => $steps,
+            ));
+        }
+        wp_send_json_success(array('message' => __('Connected.', 'payplus-payment-gateway'), 'steps' => $steps));
     }
 
-    /**
-     * AJAX handler — deactivate (uninstall) the Product Syncer on PayPlus side.
-     */
-    public static function ajax_deactivate_product_syncer()
+    private static function clear_local_connection()
     {
-        check_ajax_referer('payplus_product_sync', 'nonce');
-
-        if (!current_user_can('manage_woocommerce')) {
-            wp_send_json_error(array('message' => __('Insufficient permissions', 'payplus-payment-gateway')));
-        }
-
-        try {
-            $options   = get_option('woocommerce_payplus-payment-gateway_settings');
-            $testMode  = isset($options['api_test_mode']) && $options['api_test_mode'] === 'yes';
-            $apiKey    = $testMode ? (isset($options['dev_api_key']) ? $options['dev_api_key'] : '') : (isset($options['api_key']) ? $options['api_key'] : '');
-            $secretKey = $testMode ? (isset($options['dev_secret_key']) ? $options['dev_secret_key'] : '') : (isset($options['secret_key']) ? $options['secret_key'] : '');
-
-            $storeUrl  = site_url('/');
-            $url       = 'https://eg.invoiceplus.co.il/v1/api/wc-app/app-uninstall';
-
-            $userAgent = isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '';
-
-            $headers_arr = array(
-                'domain'        => home_url(),
-                'User-Agent'    => 'WordPress ' . $userAgent,
-                'Content-Type'  => 'application/json',
-                'Authorization' => '{"api_key":"' . $apiKey . '","secret_key":"' . $secretKey . '"}',
-            );
-
-            $payload = array(
-                'store_url' => $storeUrl,
-            );
-
-            $args = array(
-                'body'    => wp_json_encode($payload, JSON_UNESCAPED_UNICODE),
-                'timeout' => 60,
-                'headers' => $headers_arr,
-            );
-
-            $logger = wc_get_logger();
-            $logCtx = array('source' => 'payplus-product-syncer');
-            $logger->info('App Uninstall — URL: ' . $url, $logCtx);
-
-            $response = wp_remote_post($url, $args);
-
-            if (is_wp_error($response)) {
-                $logger->error('App Uninstall — WP Error: ' . $response->get_error_message(), $logCtx);
-                wp_send_json_error(array('message' => $response->get_error_message()));
-            }
-
-            $code = wp_remote_retrieve_response_code($response);
-            $body = wp_remote_retrieve_body($response);
-            $data = json_decode($body, true);
-
-            $logger->info('App Uninstall — Response HTTP ' . $code . ': ' . substr($body, 0, 2000), $logCtx);
-
-            if ($code >= 200 && $code < 300) {
-                delete_option('payplus_product_syncer_token');
-                $logger->info('Product Syncer deactivated. Token removed.', $logCtx);
-                wp_send_json_success(array(
-                    'status_code' => $code,
-                    'response'    => $data ? $data : $body,
-                ));
-            } else {
-                $error_msg = is_array($data) && !empty($data['message']) ? $data['message'] : __('Deactivation failed.', 'payplus-payment-gateway');
-                wp_send_json_error(array(
-                    'message'     => $error_msg,
-                    'status_code' => $code,
-                    'response'    => $data ? $data : $body,
-                ));
-            }
-        } catch (\Exception $e) {
-            wp_send_json_error(array('message' => 'PHP Exception: ' . $e->getMessage()));
-        } catch (\Error $e) {
-            wp_send_json_error(array('message' => 'PHP Error: ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine()));
+        foreach (array('payplus_syncer_company_uuid', 'payplus_syncer_installation_uuid', 'payplus_syncer_installed', 'payplus_syncer_tokens', 'payplus_syncer_auto_sync', 'payplus_syncer_seen_ops') as $option) {
+            delete_option($option);
         }
     }
 
-    /**
-     * AJAX handler — force deactivate: clears local token and auto-sync without calling the remote API.
-     * Use when the remote service is unreachable or the token is from a test/stale environment.
-     */
-    public static function ajax_force_deactivate_product_syncer()
+    public static function ajax_disconnect()
     {
-        check_ajax_referer('payplus_product_sync', 'nonce');
-
-        if (!current_user_can('manage_woocommerce')) {
-            wp_send_json_error(array('message' => __('Insufficient permissions', 'payplus-payment-gateway')));
+        self::ajax_guard();
+        $hooks = self::sync_app_webhooks(null);
+        if ($hooks['errors']) {
+            self::log('error', 'App webhooks on disconnect: ' . implode(' | ', $hooks['errors']));
         }
-
-        $logger = wc_get_logger();
-        $logCtx = array('source' => 'payplus-product-syncer');
-
-        delete_option('payplus_product_syncer_token');
-        delete_option('payplus_product_syncer_auto_sync');
-
-        $logger->info('Product Syncer FORCE deactivated. Local token and auto-sync cleared.', $logCtx);
-
-        wp_send_json_success(array('message' => __('Force deactivated. Token cleared.', 'payplus-payment-gateway')));
+        $res = self::api_call('POST', '/uninstall', null, true);
+        if (!self::is_ok($res)) {
+            wp_send_json_error(array('message' => self::error_message($res)));
+        }
+        self::clear_local_connection();
+        self::log('info', 'Disconnected (uninstalled for the merchant).');
+        wp_send_json_success(array('message' => __('Disconnected.', 'payplus-payment-gateway')));
     }
 
-    /**
-     * AJAX handler — toggle auto-sync option.
-     */
+    public static function ajax_force_disconnect()
+    {
+        self::ajax_guard();
+        self::clear_local_connection();
+        self::log('info', 'Force disconnect: local connection data cleared.');
+        wp_send_json_success(array('message' => __('Local connection cleared.', 'payplus-payment-gateway')));
+    }
+
     public static function ajax_toggle_auto_sync()
     {
         check_ajax_referer('payplus_product_sync', 'nonce');
-
         if (!current_user_can('manage_woocommerce')) {
             wp_send_json_error(array('message' => __('Insufficient permissions', 'payplus-payment-gateway')));
         }
-
-        $enabled = isset($_POST['enabled']) && $_POST['enabled'] === 'yes' ? 'yes' : 'no';
-        update_option('payplus_product_syncer_auto_sync', $enabled);
+        $enabled = isset($_POST['enabled']) && sanitize_text_field(wp_unslash($_POST['enabled'])) === 'yes' ? 'yes' : 'no';
+        self::update_secret_option('payplus_syncer_auto_sync', $enabled);
         wp_send_json_success(array('auto_sync' => $enabled));
     }
 
-    /**
-     * Render the product syncer admin page
-     *
-     * @return void
-     */
+    public static function ajax_sync_all()
+    {
+        self::ajax_guard();
+        if (!self::is_installed()) {
+            wp_send_json_error(array('message' => __('Connect first.', 'payplus-payment-gateway')));
+        }
+        self::enqueue('payplus_syncer_sync_all_job', array(1));
+        wp_send_json_success(array('message' => __('Started. Products are sent in the background.', 'payplus-payment-gateway')));
+    }
+
+    /* ------------------------------------------------------------------
+     * Admin page
+     * ---------------------------------------------------------------- */
+
+    private static function get_products_count()
+    {
+        $ids = wc_get_products(array(
+            'status' => array('publish', 'draft', 'pending', 'private'),
+            'limit'  => -1,
+            'return' => 'ids',
+        ));
+        return count($ids);
+    }
+
     public static function render_product_syncer_page()
     {
         if (!current_user_can('manage_woocommerce')) {
             wp_die(esc_html__('You do not have permission to access this page.', 'payplus-payment-gateway'));
         }
 
-        // Get products count
-        $products_count = self::get_products_count();
-        
-        // Get sample products
-        $sample_products = self::get_sample_products(10);
+        $installed   = self::is_installed();
+        $has_secret  = self::get_app_secret() !== '';
+        $company     = (string) get_option('payplus_syncer_company_uuid', '');
+        $auto_sync   = get_option('payplus_syncer_auto_sync', 'no');
+        $selected_hooks = self::get_selected_app_webhooks();
+
+        $js = 'jQuery(function($){'
+            . 'var nonce=' . wp_json_encode(wp_create_nonce('payplus_product_sync')) . ';'
+            . 'function call(action,data,btn){var $s=$("#payplus-syncer-status").text("..."); if(btn){btn.prop("disabled",true);}'
+            . '$.post(ajaxurl,$.extend({action:action,nonce:nonce},data||{})).done(function(r){'
+            . 'var d=r&&r.data?r.data:{};var t=(d.message||"")+(d.steps?"\n"+d.steps.join("\n"):"");'
+            . '$s.css("color",r&&r.success?"green":"#b32d2e").text(t);'
+            . 'if(r&&r.success&&action!=="payplus_syncer_save_settings"&&action!=="payplus_syncer_sync_all"&&action!=="payplus_syncer_toggle_auto_sync"){setTimeout(function(){location.reload();},1500);}'
+            . '}).fail(function(x){$s.css("color","#b32d2e").text("HTTP "+x.status+" "+x.statusText);}).always(function(){if(btn){btn.prop("disabled",false);}});}'
+            . '$("#payplus-syncer-save").on("click",function(){var hooks=$(".payplus-syncer-hook:checked").map(function(){return this.value;}).get();call("payplus_syncer_save_settings",{app_key:$("#payplus-syncer-app-key").val(),app_secret:$("#payplus-syncer-app-secret").val(),app_webhooks:hooks},$(this));});'
+            . '$("#payplus-syncer-connect").on("click",function(){call("payplus_syncer_connect",{},$(this));});'
+            . '$("#payplus-syncer-disconnect").on("click",function(){if(confirm(' . wp_json_encode(__('Disconnect the Product Syncer from PayPlus?', 'payplus-payment-gateway')) . ')){call("payplus_syncer_disconnect",{},$(this));}});'
+            . '$("#payplus-syncer-force").on("click",function(){if(confirm(' . wp_json_encode(__('Clear the local connection without notifying PayPlus?', 'payplus-payment-gateway')) . ')){call("payplus_syncer_force_disconnect",{},$(this));}});'
+            . '$("#payplus-syncer-sync-all").on("click",function(){call("payplus_syncer_sync_all",{},$(this));});'
+            . '$("#payplus-syncer-auto").on("change",function(){call("payplus_syncer_toggle_auto_sync",{enabled:$(this).is(":checked")?"yes":"no"});});'
+            . '});';
+
+        wp_register_script('payplus-product-syncer-admin', false, array('jquery'), PAYPLUS_VERSION, true);
+        wp_enqueue_script('payplus-product-syncer-admin');
+        wp_add_inline_script('payplus-product-syncer-admin', $js);
+
+        wp_register_style('payplus-product-syncer-admin', false, array(), PAYPLUS_VERSION);
+        wp_enqueue_style('payplus-product-syncer-admin');
+        wp_add_inline_style('payplus-product-syncer-admin', '.payplus-syncer-box{background:#fff;padding:20px;margin:20px 0;border:1px solid #ccc;border-radius:5px;box-shadow:0 1px 3px rgba(0,0,0,.1)}.payplus-syncer-box h2{margin-top:0;padding-bottom:10px;border-bottom:1px solid #eee}#payplus-syncer-status{white-space:pre-wrap;margin-top:12px;display:block}');
 
         ?>
         <div class="wrap">
             <h1><?php echo esc_html__('PayPlus Product Syncer', 'payplus-payment-gateway'); ?></h1>
-            <p><?php echo esc_html__('Sync your WooCommerce products with PayPlus servers.', 'payplus-payment-gateway'); ?></p>
+            <p><?php echo esc_html__('Keeps your WooCommerce products and categories up to date in PayPlus (PayPlus App Integration).', 'payplus-payment-gateway'); ?></p>
 
-            <div class="payplus-syncer-stats" style="background: #fff; padding: 20px; margin: 20px 0; border: 1px solid #ccc; border-radius: 5px;">
-                <h2><?php echo esc_html__('Product Statistics', 'payplus-payment-gateway'); ?></h2>
-                <p><strong><?php echo esc_html__('Total Products:', 'payplus-payment-gateway'); ?></strong> <?php echo esc_html($products_count); ?></p>
-            </div>
-
-            <div class="payplus-syncer-sample" style="background: #fff; padding: 20px; margin: 20px 0; border: 1px solid #ccc; border-radius: 5px;">
-                <h2><?php echo esc_html__('Sample Products', 'payplus-payment-gateway'); ?></h2>
-                <?php if (!empty($sample_products)) : ?>
-                    <table class="wp-list-table widefat fixed striped">
-                        <thead>
-                            <tr>
-                                <th><?php echo esc_html__('ID', 'payplus-payment-gateway'); ?></th>
-                                <th><?php echo esc_html__('Name', 'payplus-payment-gateway'); ?></th>
-                                <th><?php echo esc_html__('SKU', 'payplus-payment-gateway'); ?></th>
-                                <th><?php echo esc_html__('Price', 'payplus-payment-gateway'); ?></th>
-                                <th><?php echo esc_html__('Stock', 'payplus-payment-gateway'); ?></th>
-                                <th><?php echo esc_html__('Status', 'payplus-payment-gateway'); ?></th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php foreach ($sample_products as $product) : ?>
-                                <tr>
-                                    <td><?php echo esc_html($product['id']); ?></td>
-                                    <td><?php echo esc_html($product['name']); ?></td>
-                                    <td><?php echo esc_html($product['sku']); ?></td>
-                                    <td><?php echo esc_html($product['price']); ?></td>
-                                    <td><?php echo esc_html($product['stock']); ?></td>
-                                    <td><?php echo esc_html($product['status']); ?></td>
-                                </tr>
+            <div class="payplus-syncer-box">
+                <h2><?php echo esc_html__('App settings', 'payplus-payment-gateway'); ?></h2>
+                <p><?php echo esc_html__('App key and app secret are issued by PayPlus for this app. Connect logs in with the API key and secret key from the PayPlus gateway settings (current mode), then installs the app and registers the import routes.', 'payplus-payment-gateway'); ?></p>
+                <table class="form-table" role="presentation">
+                    <tr>
+                        <th><label for="payplus-syncer-app-key"><?php echo esc_html__('App key', 'payplus-payment-gateway'); ?></label></th>
+                        <td><input type="text" class="regular-text" id="payplus-syncer-app-key" value="<?php echo esc_attr(self::get_app_key()); ?>" autocomplete="off"></td>
+                    </tr>
+                    <tr>
+                        <th><label for="payplus-syncer-app-secret"><?php echo esc_html__('App secret', 'payplus-payment-gateway'); ?></label></th>
+                        <td><input type="password" class="regular-text" id="payplus-syncer-app-secret" value="" placeholder="<?php echo $has_secret ? esc_attr__('(saved - leave blank to keep)', 'payplus-payment-gateway') : ''; ?>" autocomplete="new-password"></td>
+                    </tr>
+                    <tr>
+                        <th><?php echo esc_html__('Events from PayPlus', 'payplus-payment-gateway'); ?></th>
+                        <td>
+                            <?php foreach (self::app_webhook_actions() as $action => $label) : ?>
+                                <label style="display:block;margin-bottom:6px;">
+                                    <input type="checkbox" class="payplus-syncer-hook" value="<?php echo esc_attr($action); ?>" <?php checked(in_array($action, $selected_hooks, true)); ?>>
+                                    <?php echo esc_html($label); ?>
+                                </label>
                             <?php endforeach; ?>
-                        </tbody>
-                    </table>
+                            <p class="description"><?php echo esc_html(sprintf(
+                                /* translators: %s: URL */
+                                __('Registered with PayPlus on connect (or on save when connected), sent to %s. These webhooks belong to the app: use them only when this app key is not shared with other stores.', 'payplus-payment-gateway'),
+                                self::events_url()
+                            )); ?></p>
+                        </td>
+                    </tr>
+                </table>
+                <button type="button" id="payplus-syncer-save" class="button"><?php echo esc_html__('Save settings', 'payplus-payment-gateway'); ?></button>
+            </div>
+
+            <div class="payplus-syncer-box">
+                <h2><?php echo esc_html__('Connection', 'payplus-payment-gateway'); ?></h2>
+                <?php if ($installed) : ?>
+                    <p style="color:green;font-weight:bold;"><?php echo esc_html__('Connected to PayPlus.', 'payplus-payment-gateway'); ?></p>
+                    <p><strong><?php echo esc_html__('Company:', 'payplus-payment-gateway'); ?></strong> <code><?php echo esc_html($company); ?></code></p>
+                    <p>
+                        <label>
+                            <input type="checkbox" id="payplus-syncer-auto" <?php checked($auto_sync, 'yes'); ?>>
+                            <?php echo esc_html__('Automatically send product and category changes (create, update, delete, stock) to PayPlus', 'payplus-payment-gateway'); ?>
+                        </label>
+                    </p>
+                    <p>
+                        <button type="button" id="payplus-syncer-sync-all" class="button button-primary"><?php echo esc_html__('Send all products now', 'payplus-payment-gateway'); ?></button>
+                        <span class="description"><?php echo esc_html(sprintf(
+                            /* translators: %d: number of products */
+                            __('%d products. You can also use "Sync now" in PayPlus.', 'payplus-payment-gateway'),
+                            self::get_products_count()
+                        )); ?></span>
+                    </p>
+                    <p>
+                        <button type="button" id="payplus-syncer-disconnect" class="button" style="background:#d63638;color:#fff;border-color:#d63638;"><?php echo esc_html__('Disconnect', 'payplus-payment-gateway'); ?></button>
+                        <button type="button" id="payplus-syncer-force" class="button"><?php echo esc_html__('Force disconnect (local only)', 'payplus-payment-gateway'); ?></button>
+                    </p>
                 <?php else : ?>
-                    <p><?php echo esc_html__('No products found.', 'payplus-payment-gateway'); ?></p>
+                    <p><?php echo esc_html__('Not connected. Save the app settings, then connect.', 'payplus-payment-gateway'); ?></p>
+                    <button type="button" id="payplus-syncer-connect" class="button button-primary"><?php echo esc_html__('Connect to PayPlus', 'payplus-payment-gateway'); ?></button>
                 <?php endif; ?>
+                <span id="payplus-syncer-status"></span>
             </div>
-
-            <div class="payplus-syncer-activation" style="background: #fff; padding: 20px; margin: 20px 0; border: 1px solid #ccc; border-radius: 5px;">
-                <h2><?php echo esc_html__('Service Activation', 'payplus-payment-gateway'); ?></h2>
-                <div id="payplus-activation-area">
-                    <?php $syncer_token = get_option('payplus_product_syncer_token', ''); ?>
-                    <?php if (!empty($syncer_token)) : ?>
-                        <p style="color: green; font-weight: bold;">
-                            <?php echo esc_html__('Service is activated.', 'payplus-payment-gateway'); ?>
-                        </p>
-                        <p>
-                            <strong><?php echo esc_html__('Token:', 'payplus-payment-gateway'); ?></strong>
-                            <code><?php echo esc_html(substr($syncer_token, 0, 16) . '...'); ?></code>
-                        </p>
-                        <button type="button" id="payplus-deactivate-btn" class="button" style="padding: 8px 24px; font-size: 14px; background: #d63638; color: #fff; border-color: #d63638;">
-                            <?php echo esc_html__('Deactivate Product Syncer', 'payplus-payment-gateway'); ?>
-                        </button>
-                        <button type="button" id="payplus-force-deactivate-btn" class="button" style="padding: 8px 24px; font-size: 14px; background: #888; color: #fff; border-color: #888; margin-left: 8px;">
-                            <?php echo esc_html__('Force Deactivate (Clear Token)', 'payplus-payment-gateway'); ?>
-                        </button>
-
-                        <div style="margin-top: 15px; padding: 10px; background: #f9f9f9; border: 1px solid #ddd; border-radius: 4px;">
-                            <?php $auto_sync = get_option('payplus_product_syncer_auto_sync', 'no'); ?>
-                            <label>
-                                <input type="checkbox" id="payplus-auto-sync-checkbox" <?php checked($auto_sync, 'yes'); ?>>
-                                <?php echo esc_html__('Automatically sync product changes (create, update, delete, stock) to PayPlus', 'payplus-payment-gateway'); ?>
-                            </label>
-                        </div>
-                    <?php else : ?>
-                        <p><?php echo esc_html__('Connect your store with PayPlus Product Syncer.', 'payplus-payment-gateway'); ?></p>
-                        <button type="button" id="payplus-activate-btn" class="button button-primary" style="padding: 8px 24px; font-size: 14px;">
-                            <?php echo esc_html__('Activate Product Syncer', 'payplus-payment-gateway'); ?>
-                        </button>
-                    <?php endif; ?>
-                    <span id="payplus-activation-status" style="margin-left: 10px; display: none;"></span>
-                </div>
-            </div>
-
         </div>
-
-        <script type="text/javascript">
-        jQuery(document).ready(function($) {
-            // Activation handler
-            $('#payplus-activate-btn').on('click', function() {
-                var $btn = $(this);
-                var $status = $('#payplus-activation-status');
-
-                $btn.prop('disabled', true);
-                $status.show().css('color', '#666').text('<?php echo esc_js(__('Connecting...', 'payplus-payment-gateway')); ?>');
-
-                $.ajax({
-                    url: ajaxurl,
-                    type: 'POST',
-                    data: {
-                        action: 'payplus_activate_product_syncer',
-                        nonce: '<?php echo esc_js(wp_create_nonce('payplus_product_sync')); ?>'
-                    },
-                    success: function(response) {
-                        $btn.prop('disabled', false);
-                        var d = response.data || {};
-                        var html = '';
-
-                        // Build request debug block
-                        var reqInfo = d.request || {};
-                        html += '<div style="margin-top:8px;">';
-                        html += '<strong><?php echo esc_js(__('Request:', 'payplus-payment-gateway')); ?></strong>';
-                        html += '<pre style="background:#f5f5f5;border:1px solid #ddd;padding:8px;margin:4px 0 10px;max-height:200px;overflow:auto;font-size:12px;white-space:pre-wrap;">';
-                        html += $('<span>').text(
-                            (reqInfo.method || 'GET') + ' ' + (reqInfo.url || '') + '\n\n' +
-                            'Headers:\n' + JSON.stringify(reqInfo.headers || {}, null, 2) + '\n\n' +
-                            'Body:\n' + JSON.stringify(reqInfo.body || {}, null, 2)
-                        ).html();
-                        html += '</pre>';
-
-                        // Build response debug block
-                        html += '<strong><?php echo esc_js(__('Response:', 'payplus-payment-gateway')); ?> HTTP ' + (d.status_code || '?') + '</strong>';
-                        var respHeaders = d.response_headers || {};
-                        var respBody = d.response || '';
-                        var respRaw = typeof respBody === 'object' ? JSON.stringify(respBody, null, 2) : respBody;
-                        html += '<pre style="background:#f5f5f5;border:1px solid #ddd;padding:8px;margin:4px 0 10px;max-height:300px;overflow:auto;font-size:12px;white-space:pre-wrap;">';
-                        html += $('<span>').text(
-                            'Headers:\n' + JSON.stringify(respHeaders, null, 2) + '\n\n' +
-                            'Body:\n' + respRaw
-                        ).html();
-                        html += '</pre>';
-
-                        if (response.success) {
-                            var data = d.response || d;
-                            var redirectUrl = '';
-
-                            // Check response headers for Location redirect
-                            if (respHeaders.location) {
-                                redirectUrl = respHeaders.location;
-                            }
-
-                            if (!redirectUrl) {
-                                if (typeof data === 'string') {
-                                    var urlMatch = data.match(/https?:\/\/[^\s"'<>]+/);
-                                    if (urlMatch) redirectUrl = urlMatch[0];
-                                } else if (typeof data === 'object') {
-                                    redirectUrl = data.redirect_url || data.url || data.redirect
-                                        || data.redirectUrl || data.login_url || data.loginUrl
-                                        || data.link || data.location || '';
-                                }
-                            }
-
-                            if (redirectUrl) {
-                                html = '<p><span style="color:green;font-weight:bold;"><?php echo esc_js(__('Ready!', 'payplus-payment-gateway')); ?></span> <a href="' + redirectUrl + '" target="_blank" style="font-weight:bold;"><?php echo esc_js(__('Click here to login', 'payplus-payment-gateway')); ?></a></p>' + html;
-                                $status.html(html);
-                                window.open(redirectUrl, '_blank');
-                            } else {
-                                html = '<p style="color:#666;"><?php echo esc_js(__('No redirect URL found in response.', 'payplus-payment-gateway')); ?></p>' + html;
-                                $status.html(html);
-                            }
-                        } else {
-                            var msg = d.message || '<?php echo esc_js(__('Unknown error', 'payplus-payment-gateway')); ?>';
-                            html = '<p style="color:red;font-weight:bold;"><?php echo esc_js(__('Error:', 'payplus-payment-gateway')); ?> ' + $('<span>').text(msg).html() + '</p>' + html;
-                            $status.html(html);
-                        }
-                    },
-                    error: function(xhr, status, error) {
-                        $btn.prop('disabled', false);
-                        var html = '<p style="color:red;font-weight:bold;"><?php echo esc_js(__('AJAX Error:', 'payplus-payment-gateway')); ?> ' + $('<span>').text(error).html() + '</p>';
-                        html += '<pre style="background:#fff5f5;border:1px solid #dcc;padding:8px;margin-top:6px;max-height:200px;overflow:auto;font-size:12px;white-space:pre-wrap;">';
-                        html += $('<span>').text('Status: ' + status + '\nHTTP: ' + xhr.status + ' ' + xhr.statusText + '\nResponse:\n' + (xhr.responseText || '(empty)')).html();
-                        html += '</pre>';
-                        $status.html(html);
-                    }
-                });
-            });
-
-            // Deactivation handler
-            $('#payplus-deactivate-btn').on('click', function() {
-                var $btn = $(this);
-                var $status = $('#payplus-activation-status');
-
-                if (!confirm('<?php echo esc_js(__('Are you sure you want to deactivate the Product Syncer?', 'payplus-payment-gateway')); ?>')) {
-                    return;
-                }
-
-                $btn.prop('disabled', true);
-                $status.show().css('color', '#666').text('<?php echo esc_js(__('Deactivating...', 'payplus-payment-gateway')); ?>');
-
-                $.ajax({
-                    url: ajaxurl,
-                    type: 'POST',
-                    data: {
-                        action: 'payplus_deactivate_product_syncer',
-                        nonce: '<?php echo esc_js(wp_create_nonce('payplus_product_sync')); ?>'
-                    },
-                    success: function(response) {
-                        if (response.success) {
-                            $status.css('color', 'green').text('<?php echo esc_js(__('Deactivated successfully. Reloading...', 'payplus-payment-gateway')); ?>');
-                            setTimeout(function() { location.reload(); }, 1500);
-                        } else {
-                            $btn.prop('disabled', false);
-                            $status.css('color', 'red').text('<?php echo esc_js(__('Error:', 'payplus-payment-gateway')); ?> ' + (response.data.message || '<?php echo esc_js(__('Unknown error', 'payplus-payment-gateway')); ?>'));
-                        }
-                    },
-                    error: function(xhr, status, error) {
-                        $btn.prop('disabled', false);
-                        $status.css('color', 'red').text('<?php echo esc_js(__('AJAX Error:', 'payplus-payment-gateway')); ?> ' + error);
-                    }
-                });
-            });
-
-            // Force deactivation handler — clears local token without calling the remote API
-            $('#payplus-force-deactivate-btn').on('click', function() {
-                var $btn = $(this);
-                var $status = $('#payplus-activation-status');
-
-                if (!confirm('<?php echo esc_js(__('This will clear the local token without notifying PayPlus. Use only if normal deactivation fails (e.g. test/stale token). Continue?', 'payplus-payment-gateway')); ?>')) {
-                    return;
-                }
-
-                $btn.prop('disabled', true);
-                $status.show().css('color', '#666').text('<?php echo esc_js(__('Clearing token...', 'payplus-payment-gateway')); ?>');
-
-                $.ajax({
-                    url: ajaxurl,
-                    type: 'POST',
-                    data: {
-                        action: 'payplus_force_deactivate_product_syncer',
-                        nonce: '<?php echo esc_js(wp_create_nonce('payplus_product_sync')); ?>'
-                    },
-                    success: function(response) {
-                        if (response.success) {
-                            $status.css('color', 'green').text('<?php echo esc_js(__('Token cleared. Reloading...', 'payplus-payment-gateway')); ?>');
-                            setTimeout(function() { location.reload(); }, 1500);
-                        } else {
-                            $btn.prop('disabled', false);
-                            $status.css('color', 'red').text('<?php echo esc_js(__('Error:', 'payplus-payment-gateway')); ?> ' + (response.data.message || '<?php echo esc_js(__('Unknown error', 'payplus-payment-gateway')); ?>'));
-                        }
-                    },
-                    error: function(xhr, status, error) {
-                        $btn.prop('disabled', false);
-                        $status.css('color', 'red').text('<?php echo esc_js(__('AJAX Error:', 'payplus-payment-gateway')); ?> ' + error);
-                    }
-                });
-            });
-
-            $('#payplus-auto-sync-checkbox').on('change', function() {
-                var enabled = $(this).is(':checked') ? 'yes' : 'no';
-                $.ajax({
-                    url: ajaxurl,
-                    type: 'POST',
-                    data: {
-                        action: 'payplus_toggle_auto_sync',
-                        nonce: '<?php echo esc_js(wp_create_nonce('payplus_product_sync')); ?>',
-                        enabled: enabled
-                    }
-                });
-            });
-
-        });
-        </script>
-
-        <style>
-        .payplus-syncer-stats,
-        .payplus-syncer-sample,
-        .payplus-syncer-activation {
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-        }
-        
-        .payplus-syncer-stats h2,
-        .payplus-syncer-sample h2,
-        .payplus-syncer-activation h2 {
-            margin-top: 0;
-            padding-bottom: 10px;
-            border-bottom: 1px solid #eee;
-        }
-        
-        </style>
         <?php
     }
-
-    /**
-     * Get total count of products
-     *
-     * @return int
-     */
-    private static function get_products_count()
-    {
-        $args = array(
-            'status' => array('publish', 'draft', 'pending', 'private'),
-            'limit' => -1,
-            'return' => 'ids',
-        );
-        
-        $products = wc_get_products($args);
-        return count($products);
-    }
-
-    /**
-     * Get sample products for display
-     *
-     * @param int $limit Number of products to retrieve
-     * @return array
-     */
-    private static function get_sample_products($limit = 10)
-    {
-        $args = array(
-            'status' => 'publish',
-            'limit' => $limit,
-            'orderby' => 'date',
-            'order' => 'DESC',
-        );
-        
-        $products = wc_get_products($args);
-        $sample_products = array();
-        
-        foreach ($products as $product) {
-            $sample_products[] = array(
-                'id' => $product->get_id(),
-                'name' => $product->get_name(),
-                'sku' => $product->get_sku() ? $product->get_sku() : __('N/A', 'payplus-payment-gateway'),
-                'price' => wc_price($product->get_price()),
-                'stock' => $product->is_in_stock() ? __('In Stock', 'payplus-payment-gateway') : __('Out of Stock', 'payplus-payment-gateway'),
-                'status' => ucfirst($product->get_status()),
-            );
-        }
-        
-        return $sample_products;
-    }
-
-    /**
-     * Get all products data with complete information
-     *
-     * @param int $offset Starting offset
-     * @param int $limit Number of products per batch
-     * @return array
-     */
-    public static function get_all_products_data($offset = 0, $limit = 50)
-    {
-        $args = array(
-            'status' => array('publish', 'draft', 'pending', 'private'),
-            'limit' => $limit,
-            'offset' => $offset,
-            'orderby' => 'ID',
-            'order' => 'ASC',
-        );
-        
-        $products = wc_get_products($args);
-        $products_data = array();
-        
-        foreach ($products as $product) {
-            $products_data[] = self::get_complete_product_data($product);
-        }
-        
-        return $products_data;
-    }
-
-    /**
-     * Get products for syncing (legacy method, kept for compatibility)
-     *
-     * @param int $offset Starting offset
-     * @param int $limit Number of products per batch
-     * @return array
-     */
-    public static function get_products_for_sync($offset = 0, $limit = 50)
-    {
-        return self::get_all_products_data($offset, $limit);
-    }
-
-    /**
-     * Get complete product data with ALL information
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_complete_product_data($product)
-    {
-        $product_id = $product->get_id();
-        $product_type = $product->get_type();
-
-        $data = array(
-            // Basic Information
-            'id' => $product_id,
-            'parent_id' => $product->get_parent_id(),
-            'name' => $product->get_name(),
-            'slug' => $product->get_slug(),
-            'permalink' => get_permalink($product_id),
-            'type' => $product_type,
-            'status' => $product->get_status(),
-            'featured' => $product->get_featured(),
-            'catalog_visibility' => $product->get_catalog_visibility(),
-            'sku' => $product->get_sku(),
-            
-            // Descriptions
-            'description' => $product->get_description(),
-            'short_description' => $product->get_short_description(),
-            
-            // Pricing
-            'price' => $product->get_price(),
-            'regular_price' => $product->get_regular_price(),
-            'sale_price' => $product->get_sale_price(),
-            'price_html' => $product->get_price_html(),
-            'on_sale' => $product->is_on_sale(),
-            'date_on_sale_from' => $product->get_date_on_sale_from() ? $product->get_date_on_sale_from()->date('Y-m-d H:i:s') : null,
-            'date_on_sale_to' => $product->get_date_on_sale_to() ? $product->get_date_on_sale_to()->date('Y-m-d H:i:s') : null,
-            
-            // Tax
-            'tax_status' => $product->get_tax_status(),
-            'tax_class' => $product->get_tax_class(),
-            
-            // Stock
-            'manage_stock' => $product->get_manage_stock(),
-            'stock_quantity' => $product->get_stock_quantity(),
-            'stock_status' => $product->get_stock_status(),
-            'backorders' => $product->get_backorders(),
-            'backorders_allowed' => $product->backorders_allowed(),
-            'backordered' => $product->is_on_backorder(),
-            'low_stock_amount' => $product->get_low_stock_amount(),
-            'sold_individually' => $product->get_sold_individually(),
-            
-            // Shipping
-            'weight' => $product->get_weight(),
-            'length' => $product->get_length(),
-            'width' => $product->get_width(),
-            'height' => $product->get_height(),
-            'dimensions' => array(
-                'length' => $product->get_length(),
-                'width' => $product->get_width(),
-                'height' => $product->get_height(),
-            ),
-            'shipping_class' => $product->get_shipping_class(),
-            'shipping_class_id' => $product->get_shipping_class_id(),
-            
-            // Upsells & Cross-sells
-            'upsell_ids' => $product->get_upsell_ids(),
-            'cross_sell_ids' => $product->get_cross_sell_ids(),
-            
-            // Attributes
-            'attributes' => self::get_product_attributes_complete($product),
-            'default_attributes' => $product->get_default_attributes(),
-            
-            // Categories & Tags
-            'categories' => self::get_product_terms($product_id, 'product_cat'),
-            'tags' => self::get_product_terms($product_id, 'product_tag'),
-            
-            // Images
-            'images' => self::get_product_images_complete($product),
-            
-            // Reviews
-            'reviews_allowed' => $product->get_reviews_allowed(),
-            'average_rating' => $product->get_average_rating(),
-            'rating_count' => $product->get_rating_count(),
-            'rating_counts' => $product->get_rating_counts(),
-            'review_count' => $product->get_review_count(),
-            
-            // Purchase note
-            'purchase_note' => $product->get_purchase_note(),
-            
-            // Menu order
-            'menu_order' => $product->get_menu_order(),
-            
-            // Virtual & Downloadable
-            'virtual' => $product->is_virtual(),
-            'downloadable' => $product->is_downloadable(),
-            'downloads' => self::get_product_downloads($product),
-            'download_limit' => $product->get_download_limit(),
-            'download_expiry' => $product->get_download_expiry(),
-            
-            // Dates
-            'date_created' => $product->get_date_created() ? $product->get_date_created()->date('Y-m-d H:i:s') : null,
-            'date_modified' => $product->get_date_modified() ? $product->get_date_modified()->date('Y-m-d H:i:s') : null,
-            
-            // Meta data
-            'meta_data' => self::get_product_meta_data($product),
-            
-            // Variations (for variable products)
-            'variations' => array(),
-            
-            // Grouped products
-            'grouped_products' => array(),
-        );
-
-        // Add variations for variable products
-        if ($product_type === 'variable') {
-            $data['variations'] = self::get_product_variations($product);
-        }
-
-        // Add grouped products
-        if ($product_type === 'grouped') {
-            $data['grouped_products'] = $product->get_children();
-        }
-
-        return $data;
-    }
-
-    /**
-     * Format a single product for syncing (legacy method for compatibility)
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function format_product_for_sync($product)
-    {
-        return self::get_complete_product_data($product);
-    }
-
-    /**
-     * Get product images with complete data
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_product_images_complete($product)
-    {
-        $images = array();
-        
-        // Main image
-        if ($product->get_image_id()) {
-            $images[] = array(
-                'id' => $product->get_image_id(),
-                'src' => wp_get_attachment_url($product->get_image_id()),
-                'name' => get_the_title($product->get_image_id()),
-                'alt' => get_post_meta($product->get_image_id(), '_wp_attachment_image_alt', true),
-                'position' => 0,
-            );
-        }
-        
-        // Gallery images
-        $gallery_ids = $product->get_gallery_image_ids();
-        $position = 1;
-        foreach ($gallery_ids as $image_id) {
-            $images[] = array(
-                'id' => $image_id,
-                'src' => wp_get_attachment_url($image_id),
-                'name' => get_the_title($image_id),
-                'alt' => get_post_meta($image_id, '_wp_attachment_image_alt', true),
-                'position' => $position,
-            );
-            $position++;
-        }
-        
-        return $images;
-    }
-
-    /**
-     * Get product attributes with complete data
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_product_attributes_complete($product)
-    {
-        $attributes = array();
-        
-        foreach ($product->get_attributes() as $attribute) {
-            if (is_object($attribute)) {
-                $attribute_data = array(
-                    'id' => $attribute->get_id(),
-                    'name' => $attribute->get_name(),
-                    'position' => $attribute->get_position(),
-                    'visible' => $attribute->get_visible(),
-                    'variation' => $attribute->get_variation(),
-                    'options' => array(),
-                );
-
-                // Get attribute options/values
-                if ($attribute->is_taxonomy()) {
-                    $terms = $attribute->get_terms();
-                    foreach ($terms as $term) {
-                        $attribute_data['options'][] = array(
-                            'id' => $term->term_id,
-                            'name' => $term->name,
-                            'slug' => $term->slug,
-                        );
-                    }
-                } else {
-                    $attribute_data['options'] = $attribute->get_options();
-                }
-
-                $attributes[] = $attribute_data;
-            }
-        }
-        
-        return $attributes;
-    }
-
-    /**
-     * Get product categories and tags with complete data
-     *
-     * @param int $product_id
-     * @param string $taxonomy
-     * @return array
-     */
-    private static function get_product_terms($product_id, $taxonomy)
-    {
-        $terms = wp_get_post_terms($product_id, $taxonomy);
-        $terms_data = array();
-
-        if (!is_wp_error($terms)) {
-            foreach ($terms as $term) {
-                $terms_data[] = array(
-                    'id' => $term->term_id,
-                    'name' => $term->name,
-                    'slug' => $term->slug,
-                );
-            }
-        }
-
-        return $terms_data;
-    }
-
-    /**
-     * Get product downloads
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_product_downloads($product)
-    {
-        $downloads = array();
-        
-        foreach ($product->get_downloads() as $download_id => $download) {
-            $downloads[] = array(
-                'id' => $download_id,
-                'name' => $download->get_name(),
-                'file' => $download->get_file(),
-            );
-        }
-        
-        return $downloads;
-    }
-
-    /**
-     * Get all product meta data
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_product_meta_data($product)
-    {
-        $meta_data = array();
-        
-        foreach ($product->get_meta_data() as $meta) {
-            $meta_data[] = array(
-                'id' => $meta->id,
-                'key' => $meta->key,
-                'value' => $meta->value,
-            );
-        }
-        
-        return $meta_data;
-    }
-
-    /**
-     * Get all variations for a variable product
-     *
-     * @param WC_Product_Variable $product
-     * @return array
-     */
-    private static function get_product_variations($product)
-    {
-        $variations = array();
-        $variation_ids = $product->get_children();
-
-        foreach ($variation_ids as $variation_id) {
-            $variation = wc_get_product($variation_id);
-            
-            if (!$variation) {
-                continue;
-            }
-
-            $variations[] = array(
-                'id' => $variation->get_id(),
-                'sku' => $variation->get_sku(),
-                'permalink' => get_permalink($variation->get_id()),
-                'description' => $variation->get_description(),
-                
-                // Pricing
-                'price' => $variation->get_price(),
-                'regular_price' => $variation->get_regular_price(),
-                'sale_price' => $variation->get_sale_price(),
-                'on_sale' => $variation->is_on_sale(),
-                'date_on_sale_from' => $variation->get_date_on_sale_from() ? $variation->get_date_on_sale_from()->date('Y-m-d H:i:s') : null,
-                'date_on_sale_to' => $variation->get_date_on_sale_to() ? $variation->get_date_on_sale_to()->date('Y-m-d H:i:s') : null,
-                
-                // Stock
-                'manage_stock' => $variation->get_manage_stock(),
-                'stock_quantity' => $variation->get_stock_quantity(),
-                'stock_status' => $variation->get_stock_status(),
-                'backorders' => $variation->get_backorders(),
-                'backorders_allowed' => $variation->backorders_allowed(),
-                
-                // Shipping
-                'weight' => $variation->get_weight(),
-                'length' => $variation->get_length(),
-                'width' => $variation->get_width(),
-                'height' => $variation->get_height(),
-                'shipping_class' => $variation->get_shipping_class(),
-                'shipping_class_id' => $variation->get_shipping_class_id(),
-                
-                // Tax
-                'tax_status' => $variation->get_tax_status(),
-                'tax_class' => $variation->get_tax_class(),
-                
-                // Images
-                'image' => $variation->get_image_id() ? array(
-                    'id' => $variation->get_image_id(),
-                    'src' => wp_get_attachment_url($variation->get_image_id()),
-                    'name' => get_the_title($variation->get_image_id()),
-                    'alt' => get_post_meta($variation->get_image_id(), '_wp_attachment_image_alt', true),
-                ) : null,
-                
-                // Attributes
-                'attributes' => ($variation instanceof WC_Product_Variation) ? $variation->get_variation_attributes() : array(),
-                
-                // Virtual & Downloadable
-                'virtual' => $variation->is_virtual(),
-                'downloadable' => $variation->is_downloadable(),
-                'downloads' => self::get_product_downloads($variation),
-                'download_limit' => $variation->get_download_limit(),
-                'download_expiry' => $variation->get_download_expiry(),
-                
-                // Meta data
-                'meta_data' => self::get_product_meta_data($variation),
-            );
-        }
-
-        return $variations;
-    }
-
-    /**
-     * Get products in PayPlus Commerce format
-     *
-     * @param int $offset Starting offset
-     * @param int $limit Number of products per batch
-     * @return array
-     */
-    public static function get_commerce_format_data($offset = 0, $limit = 50)
-    {
-        $args = array(
-            'status' => array('publish', 'draft', 'pending', 'private'),
-            'limit' => $limit,
-            'offset' => $offset,
-            'orderby' => 'ID',
-            'order' => 'ASC',
-        );
-        
-        $products = wc_get_products($args);
-        $products_data = array();
-        
-        $payplus_settings = get_option('woocommerce_payplus-payment-gateway_settings');
-        $testMode = isset($payplus_settings['api_test_mode']) && $payplus_settings['api_test_mode'] === 'yes';
-        $pageUid  = $testMode
-            ? (isset($payplus_settings['dev_payment_page_id']) ? $payplus_settings['dev_payment_page_id'] : '')
-            : (isset($payplus_settings['payment_page_id']) ? $payplus_settings['payment_page_id'] : '');
-
-        $company = array(
-            'id' => self::get_site_uid(),
-        );
-        
-        foreach ($products as $product) {
-            $products_data[] = self::transform_to_commerce_format($product, $company);
-        }
-        
-        return $products_data;
-    }
-
-    /**
-     * Transform WooCommerce product to PayPlus Commerce format
-     *
-     * @param WC_Product $product
-     * @param array $company Company info with 'id' (payment_page_uid)
-     * @param array $exclude_variation_ids Variation IDs to exclude.
-     * @return array
-     */
-    private static function transform_to_commerce_format($product, $company, $exclude_variation_ids = array())
-    {
-        $product_id = intval($product->get_id());
-        $product_type = strval($product->get_type());
-        $currency = strval(get_woocommerce_currency());
-        
-        // Get product media
-        $media = self::compose_product_media_for_bus($product);
-        
-        // Get product options (for variants)
-        $product_options = self::get_product_options($product);
-        
-        // Get product variants
-        $product_variants = array();
-        if ($product_type === 'variable') {
-            $variation_ids = $product->get_children();
-            foreach ($variation_ids as $variation_id) {
-                if (in_array($variation_id, $exclude_variation_ids, true)) {
-                    continue;
-                }
-                $variation = wc_get_product($variation_id);
-                if ($variation) {
-                    $product_variants[] = $variation;
-                }
-            }
-        } else {
-            $product_variants[] = $product;
-        }
-        
-        // Get categories (collections) with media
-        $categories = self::transform_categories_to_handle($product_id);
-        
-        // Get tags
-        $tags = self::get_tags_from_product($product);
-        
-        // Transform variants using composeProductVariantForBus
-        $variants = self::compose_product_variant_for_bus($product_variants, $product_options, $product);
-        
-        // Get VAT type from variants
-        $vat_type = self::get_product_vat_type($product_variants);
-        
-        // Get description (bodyHtml/body_html equivalent)
-        $description = $product->get_description();
-        if (!$description || $description === '') {
-            $description = $product->get_short_description();
-        }
-        // Convert HTML entities and clean up
-        $description = $description ?: '';
-        
-        // Determine manage_inventory from first variant
-        // Matches: product.variants && product.variants.length > 0 && product.variants[0].inventoryManagement ? true : false
-        $manage_inventory = false;
-        if (!empty($product_variants) && $product_variants[0] instanceof WC_Product) {
-            $first_variant = $product_variants[0];
-            $manage_stock = $first_variant->get_manage_stock();
-            $manage_inventory = ($manage_stock === true || $manage_stock === 'yes') ? true : false;
-        }
-
-        $commerce_product = array(
-            'company_id' => strval($company['id']),
-            'name' => strval($product->get_name()),
-            'external_id' => strval($product_id),
-            'description' => strval($description),
-            'valid' => strtolower($product->get_status()) === 'publish',
-            'vat_type' => $vat_type,
-            'default' => false,
-            'system_product' => false,
-            'guide_document_url' => null,
-            'currency_code' => !empty($variants) && isset($variants[0]['pricing'][0]['currency_code']) 
-                ? strval($variants[0]['pricing'][0]['currency_code']) 
-                : strval($currency),
-            'has_variants' => count($variants) > 1,
-            'selling_unit_type' => 'UNITS',
-            'manage_inventory' => $manage_inventory,
-            'is_serial' => false,
-            'variants' => $variants,
-            'categories_to_handle' => $categories,
-            'tags_to_handle' => $tags,
-            'media_to_handle' => $media,
-            'external_ids' => array(
-                array(
-                    'platform_id' => intval(2),
-                    'external_id' => strval($product_id),
-                    'external_id_source_field' => 'id',
-                ),
-            ),
-            'source_type' => 'woocommerce',
-        );
-
-        return $commerce_product;
-    }
-
-    /**
-     * Transform simple product to variant format
-     *
-     * @param WC_Product $product
-     * @param string $currency
-     * @param bool $is_main
-     * @return array
-     */
-    private static function transform_simple_product_variant($product, $currency, $is_main = true)
-    {
-        // Properly round prices like TypeScript (Math.round(price * 100) / 100)
-        $price = round(floatval($product->get_price() ?: 0) * 100) / 100;
-        $regular_price = round(floatval($product->get_regular_price() ?: $price) * 100) / 100;
-        $sale_price = round(floatval($product->get_sale_price() ?: 0) * 100) / 100;
-
-        // Determine inventory status
-        $stock_quantity = $product->get_stock_quantity();
-        $inventory_status = 'AVAILABLE';
-        if ($stock_quantity !== null) {
-            $stock_quantity = intval($stock_quantity);
-            if ($stock_quantity > 10) {
-                $inventory_status = 'AVAILABLE';
-            } elseif ($stock_quantity > 0) {
-                $inventory_status = 'SLOW';
-            } else {
-                $inventory_status = 'DEAD';
-            }
-        } elseif (!$product->is_in_stock()) {
-            $inventory_status = 'DEAD';
-        }
-
-        $backorders = $product->get_backorders();
-        $continue_selling = boolval($backorders === 'yes' || $backorders === 'notify');
-        
-        $sku = $product->get_sku();
-        $sku_value = $sku && $sku !== '' ? strval($sku) : null;
-
-        $variant = array(
-            'id' => intval(0),
-            'uuid' => strval(''),
-            'sku' => $sku_value,
-            'name' => strval($product->get_name()),
-            'is_main' => boolval($is_main),
-            'system_default' => boolval(false),
-            'inventory_status' => strval($inventory_status),
-            'inventory_quantity' => $stock_quantity !== null ? intval($stock_quantity) : 0,
-            'continue_selling_out_of_stock' => $continue_selling,
-            'item_type' => strval('P'),
-            'pricing' => array(
-                array(
-                    'uuid' => strval(''),
-                    'currency_code' => strval($currency),
-                    'value' => floatval($price),
-                    'price' => floatval($price),
-                    'start_at' => strval(gmdate('Y-m-d\TH:i:s\Z')),
-                    'finish_at' => null,
-                )
-            ),
-            'external_ids' => array(
-                array(
-                    'platform_id' => intval(2),
-                    'external_id' => intval($product->get_id()),
-                    'external_id_source_field' => strval('id')
-                )
-            ),
-            'media' => self::transform_variant_media($product),
-            'properties' => array(),
-            'created_at' => $product->get_date_created() ? strval($product->get_date_created()->date('c')) : strval(gmdate('c')),
-            'updated_at' => $product->get_date_modified() ? strval($product->get_date_modified()->date('c')) : strval(gmdate('c')),
-            'deleted_at' => null,
-            'is_deleted' => boolval(false),
-        );
-
-        // Add sale price if exists
-        if ($sale_price > 0 && $sale_price < $regular_price) {
-            $date_on_sale_from = $product->get_date_on_sale_from();
-            $date_on_sale_to = $product->get_date_on_sale_to();
-            
-            $variant['pricing'][] = array(
-                'uuid' => strval(''),
-                'currency_code' => strval($currency),
-                'value' => floatval($sale_price),
-                'price' => floatval($sale_price),
-                'start_at' => $date_on_sale_from ? strval($date_on_sale_from->date('c')) : strval(gmdate('Y-m-d\TH:i:s\Z')),
-                'finish_at' => $date_on_sale_to ? strval($date_on_sale_to->date('c')) : null,
-            );
-        }
-
-        return $variant;
-    }
-
-    /**
-     * Transform variable product variations to commerce variants
-     *
-     * @param WC_Product_Variable $product
-     * @param string $currency
-     * @return array
-     */
-    private static function transform_variable_product_variants($product, $currency)
-    {
-        $variants = array();
-        $variation_ids = $product->get_children();
-        $is_first = true;
-
-        foreach ($variation_ids as $variation_id) {
-            $variation = wc_get_product($variation_id);
-            
-            if (!$variation) {
-                continue;
-            }
-
-            // Properly round prices
-            $price = round(floatval($variation->get_price() ?: 0) * 100) / 100;
-            $regular_price = round(floatval($variation->get_regular_price() ?: $price) * 100) / 100;
-            $sale_price = round(floatval($variation->get_sale_price() ?: 0) * 100) / 100;
-
-            // Determine inventory status
-            $stock_quantity = $variation->get_stock_quantity();
-            $inventory_status = 'AVAILABLE';
-            if ($stock_quantity !== null) {
-                $stock_quantity = intval($stock_quantity);
-                if ($stock_quantity > 10) {
-                    $inventory_status = 'AVAILABLE';
-                } elseif ($stock_quantity > 0) {
-                    $inventory_status = 'SLOW';
-                } else {
-                    $inventory_status = 'DEAD';
-                }
-            } elseif (!$variation->is_in_stock()) {
-                $inventory_status = 'DEAD';
-            }
-
-            // Get variation attributes as properties
-            $properties = array();
-            $attributes = ($variation instanceof WC_Product_Variation) ? $variation->get_variation_attributes() : array();
-            foreach ($attributes as $attr_name => $attr_value) {
-                // Remove 'attribute_' prefix if present
-                $property_name = str_replace('attribute_', '', $attr_name);
-                $property_name = str_replace('pa_', '', $property_name); // Remove taxonomy prefix
-                $property_name = ucwords(str_replace('-', ' ', $property_name));
-                
-                $properties[] = array(
-                    'property_type_uid' => intval(0), // Will be created/matched on commerce side
-                    'value' => strval($attr_value),
-                    'property_type_name' => strval($property_name),
-                );
-            }
-
-            $backorders = $variation->get_backorders();
-            $continue_selling = boolval($backorders === 'yes' || $backorders === 'notify');
-            
-            $sku = $variation->get_sku();
-            $sku_value = $sku && $sku !== '' ? strval($sku) : null;
-
-            $variant_data = array(
-                'id' => intval(0),
-                'uuid' => strval(''),
-                'sku' => $sku_value,
-                'name' => strval($variation->get_name()),
-                'is_main' => boolval($is_first),
-                'system_default' => boolval(false),
-                'inventory_status' => strval($inventory_status),
-                'inventory_quantity' => $stock_quantity !== null ? intval($stock_quantity) : 0,
-                'continue_selling_out_of_stock' => $continue_selling,
-                'item_type' => strval('P'),
-                'pricing' => array(
-                    array(
-                        'uuid' => strval(''),
-                        'currency_code' => strval($currency),
-                        'value' => floatval($price),
-                        'price' => floatval($price),
-                        'start_at' => strval(gmdate('Y-m-d\TH:i:s\Z')),
-                        'finish_at' => null,
-                    )
-                ),
-                'external_ids' => array(
-                    array(
-                        'platform_id' => intval(2),
-                        'external_id' => intval($variation_id),
-                        'external_id_source_field' => strval('id')
-                    )
-                ),
-                'media' => self::transform_variant_media($variation),
-                'properties' => $properties,
-                'created_at' => $variation->get_date_created() ? strval($variation->get_date_created()->date('c')) : strval(gmdate('c')),
-                'updated_at' => $variation->get_date_modified() ? strval($variation->get_date_modified()->date('c')) : strval(gmdate('c')),
-                'deleted_at' => null,
-                'is_deleted' => boolval(false),
-            );
-
-            // Add sale price if exists
-            if ($sale_price > 0 && $sale_price < $regular_price) {
-                $date_on_sale_from = $variation->get_date_on_sale_from();
-                $date_on_sale_to = $variation->get_date_on_sale_to();
-                
-                $variant_data['pricing'][] = array(
-                    'uuid' => strval(''),
-                    'currency_code' => strval($currency),
-                    'value' => floatval($sale_price),
-                    'price' => floatval($sale_price),
-                    'start_at' => $date_on_sale_from ? strval($date_on_sale_from->date('c')) : strval(gmdate('Y-m-d\TH:i:s\Z')),
-                    'finish_at' => $date_on_sale_to ? strval($date_on_sale_to->date('c')) : null,
-                );
-            }
-
-            $variants[] = $variant_data;
-            $is_first = false;
-        }
-
-        return $variants;
-    }
-
-    /**
-     * Transform product categories for commerce (legacy method)
-     *
-     * @param int $product_id
-     * @return array
-     */
-    private static function transform_categories($product_id)
-    {
-        $categories = array();
-        $terms = wp_get_post_terms($product_id, 'product_cat');
-
-        if (!is_wp_error($terms)) {
-            foreach ($terms as $term) {
-                $categories[] = array(
-                    'id' => intval($term->term_id),
-                    'uuid' => strval($term->slug),
-                    'name' => strval($term->name),
-                );
-            }
-        }
-
-        return $categories;
-    }
-
-    /**
-     * Transform product categories to categories_to_handle format with media
-     *
-     * @param int $product_id
-     * @return array
-     */
-    private static function transform_categories_to_handle($product_id)
-    {
-        $categories = array();
-        $terms = wp_get_post_terms($product_id, 'product_cat');
-
-        if (!is_wp_error($terms)) {
-            foreach ($terms as $term) {
-                // Get category image/thumbnail
-                $image_id = get_term_meta($term->term_id, 'thumbnail_id', true);
-                $category_images = array();
-                
-                if ($image_id) {
-                    $image_url = wp_get_attachment_url($image_id);
-                    if ($image_url) {
-                        // Format as object similar to Shopify's structure
-                        $category_images[] = array(
-                            'id' => intval($image_id),
-                            'url' => strval($image_url),
-                            'altText' => get_post_meta($image_id, '_wp_attachment_image_alt', true) ?: '',
-                            'width' => 0, // WooCommerce doesn't store this in term meta
-                            'height' => 0, // WooCommerce doesn't store this in term meta
-                        );
-                    }
-                }
-                
-                $categories[] = array(
-                    'id' => intval($term->term_id),
-                    'name' => strval($term->name),
-                    'media_to_handle' => self::compose_category_media_for_bus($category_images),
-                );
-            }
-        }
-
-        return $categories;
-    }
-
-    /**
-     * Transform product tags for commerce (legacy method)
-     *
-     * @param int $product_id
-     * @return array
-     */
-    private static function transform_tags($product_id)
-    {
-        $tags = array();
-        $terms = wp_get_post_terms($product_id, 'product_tag');
-
-        if (!is_wp_error($terms)) {
-            foreach ($terms as $term) {
-                $tags[] = strval($term->name);
-            }
-        }
-
-        return $tags;
-    }
-
-    /**
-     * Get tags from product (for tags_to_handle)
-     * Handles both string and array formats
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_tags_from_product($product)
-    {
-        $tags = array();
-        $product_id = $product->get_id();
-        $terms = wp_get_post_terms($product_id, 'product_tag');
-
-        if (!is_wp_error($terms)) {
-            foreach ($terms as $term) {
-                $tags[] = strval($term->name);
-            }
-        }
-
-        return $tags;
-    }
-
-    /**
-     * Transform product media for commerce (returns URLs for media service to download) - legacy method
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function transform_product_media($product)
-    {
-        $media = array();
-        
-        // Main image
-        if ($product->get_image_id()) {
-            $image_url = wp_get_attachment_url($product->get_image_id());
-            if ($image_url) {
-                $media[] = strval($image_url);
-            }
-        }
-        
-        // Gallery images
-        $gallery_ids = $product->get_gallery_image_ids();
-        foreach ($gallery_ids as $image_id) {
-            $image_url = wp_get_attachment_url($image_id);
-            if ($image_url) {
-                $media[] = strval($image_url);
-            }
-        }
-        
-        return $media;
-    }
-
-    /**
-     * Compose product media for bus (media_to_handle format)
-     * Returns array of media objects with {url, mimetype, name}
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function compose_product_media_for_bus($product)
-    {
-        $media = array();
-        
-        // Main image
-        if ($product->get_image_id()) {
-            $image_id = $product->get_image_id();
-            $image_url = wp_get_attachment_url($image_id);
-            if ($image_url) {
-                $jpg_url = strtok($image_url, '?'); // Remove query params
-                $extension = strtolower(pathinfo($jpg_url, PATHINFO_EXTENSION));
-                $allowed_extensions = array('jpg', 'jpeg', 'png', 'gif', 'webp');
-                
-                if (in_array($extension, $allowed_extensions)) {
-                    $name = basename($jpg_url) ?: "image_{$image_id}.{$extension}";
-                    // Use image/jpg for jpg files to match Shopify format
-                    $mimetype = ($extension === 'jpg' || $extension === 'jpeg') ? 'image/jpg' : "image/{$extension}";
-                    
-                    $media[] = array(
-                        'url' => strval($jpg_url),
-                        'mimetype' => $mimetype,
-                        'name' => $name,
-                    );
-                }
-            }
-        }
-        
-        // Gallery images
-        $gallery_ids = $product->get_gallery_image_ids();
-        foreach ($gallery_ids as $image_id) {
-            $image_url = wp_get_attachment_url($image_id);
-            if ($image_url) {
-                $jpg_url = strtok($image_url, '?'); // Remove query params
-                $extension = strtolower(pathinfo($jpg_url, PATHINFO_EXTENSION));
-                $allowed_extensions = array('jpg', 'jpeg', 'png', 'gif', 'webp');
-                
-                if (in_array($extension, $allowed_extensions)) {
-                    $name = basename($jpg_url) ?: "image_{$image_id}.{$extension}";
-                    // Use image/jpg for jpg files to match Shopify format
-                    $mimetype = ($extension === 'jpg' || $extension === 'jpeg') ? 'image/jpg' : "image/{$extension}";
-                    
-                    $media[] = array(
-                        'url' => strval($jpg_url),
-                        'mimetype' => $mimetype,
-                        'name' => $name,
-                    );
-                }
-            }
-        }
-        
-        return $media;
-    }
-
-    /**
-     * Compose category media for bus (media_to_handle format for categories)
-     * Returns array of media objects with {url, mimetype, name}
-     * Accepts array of objects with {id, url, altText, width, height} or URL strings
-     *
-     * @param array $images Array of image objects or URL strings
-     * @return array
-     */
-    private static function compose_category_media_for_bus($images)
-    {
-        $media = array();
-        
-        if (is_array($images)) {
-            foreach ($images as $image_data) {
-                // Handle both URL strings and objects with url property
-                $image_url = is_string($image_data) ? $image_data : (isset($image_data['url']) ? $image_data['url'] : null);
-                $image_id = is_array($image_data) && isset($image_data['id']) ? $image_data['id'] : null;
-                
-                if ($image_url) {
-                    $jpg_url = strtok($image_url, '?'); // Remove query params
-                    $extension = strtolower(pathinfo($jpg_url, PATHINFO_EXTENSION));
-                    $allowed_extensions = array('jpg', 'jpeg', 'png', 'gif', 'webp');
-                    
-                    if (in_array($extension, $allowed_extensions)) {
-                        $name = basename($jpg_url) ?: ($image_id ? "image_{$image_id}.{$extension}" : "image_" . uniqid() . ".{$extension}");
-                        // Use image/jpg for jpg files to match Shopify format
-                        $mimetype = ($extension === 'jpg' || $extension === 'jpeg') ? 'image/jpg' : "image/{$extension}";
-                        
-                        $media[] = array(
-                            'url' => strval($jpg_url),
-                            'mimetype' => $mimetype,
-                            'name' => $name,
-                        );
-                    }
-                }
-            }
-        }
-        
-        return $media;
-    }
-
-    /**
-     * Transform variant media for commerce
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function transform_variant_media($product)
-    {
-        $media = array();
-        
-        if ($product->get_image_id()) {
-            $image_url = wp_get_attachment_url($product->get_image_id());
-            if ($image_url) {
-                $media[] = strval($image_url);
-            }
-        }
-        
-        return $media;
-    }
-
-    /**
-     * Get product VAT type from variants
-     * Returns 1 for VAT_INCLUDED, 0 for VAT_EXEMPT
-     *
-     * @param array $variants Array of WC_Product objects
-     * @return int
-     */
-    private static function get_product_vat_type($variants)
-    {
-        if (empty($variants)) {
-            return 1; // Default to VAT_INCLUDED
-        }
-        
-        // Check first variant's tax status
-        $first_variant = $variants[0];
-        if ($first_variant instanceof WC_Product) {
-            if ($first_variant->get_tax_status() === 'none') {
-                return 0; // VAT_EXEMPT
-            }
-        }
-        
-        return 1; // VAT_INCLUDED
-    }
-
-    /**
-     * Get product options (for variant composition)
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_product_options($product)
-    {
-        $options = array();
-        $attributes = $product->get_attributes();
-        
-        foreach ($attributes as $attribute) {
-            if (is_object($attribute)) {
-                $option = array(
-                    'name' => $attribute->get_name(),
-                    'position' => $attribute->get_position(),
-                    'values' => array(),
-                );
-                
-                if ($attribute->is_taxonomy()) {
-                    $terms = $attribute->get_terms();
-                    foreach ($terms as $term) {
-                        $option['values'][] = $term->name;
-                    }
-                } else {
-                    $option['values'] = $attribute->get_options();
-                }
-                
-                $options[] = $option;
-            }
-        }
-        
-        return $options;
-    }
-
-    /**
-     * Compose product variant for bus (new schema format)
-     *
-     * @param array $product_variants Array of WC_Product objects
-     * @param array $product_options Array of product options
-     * @param WC_Product $product Parent product
-     * @return array
-     */
-    private static function compose_product_variant_for_bus($product_variants, $product_options, $product)
-    {
-        $variants = array();
-        $currency = strval(get_woocommerce_currency());
-        $is_first = true;
-        
-        foreach ($product_variants as $variant) {
-            if (!($variant instanceof WC_Product)) {
-                continue;
-            }
-            
-            // Properly round prices
-            $price = round(floatval($variant->get_price() ?: 0) * 100) / 100;
-            $regular_price = round(floatval($variant->get_regular_price() ?: $price) * 100) / 100;
-            $sale_price = round(floatval($variant->get_sale_price() ?: 0) * 100) / 100;
-            
-            // Determine inventory status
-            $stock_quantity = $variant->get_stock_quantity();
-            $inventory_status = 'AVAILABLE';
-            if ($stock_quantity !== null) {
-                $stock_quantity = intval($stock_quantity);
-                if ($stock_quantity > 10) {
-                    $inventory_status = 'AVAILABLE';
-                } elseif ($stock_quantity > 0) {
-                    $inventory_status = 'SLOW';
-                } else {
-                    $inventory_status = 'DEAD';
-                }
-            } elseif (!$variant->is_in_stock()) {
-                $inventory_status = 'DEAD';
-            }
-            
-            // Get variant properties from attributes (properties_to_handle format)
-            $properties = array();
-            $options_array = array(); // For variant options
-            
-            if ($variant instanceof WC_Product_Variation) {
-                $attributes = $variant->get_variation_attributes();
-                foreach ($attributes as $attr_name => $attr_value) {
-                    // Remove 'attribute_' prefix if present
-                    $property_name = str_replace('attribute_', '', $attr_name);
-                    $property_name = str_replace('pa_', '', $property_name); // Remove taxonomy prefix
-                    $property_name = ucwords(str_replace('-', ' ', $property_name));
-                    
-                    $properties[] = array(
-                        'property_type_name' => strval($property_name),
-                        'value' => strval($attr_value),
-                    );
-                    
-                    // Add to options array
-                    $options_array[] = strval($attr_value);
-                }
-            }
-            
-            $backorders = $variant->get_backorders();
-            $continue_selling = ($backorders === 'yes' || $backorders === 'notify');
-            
-            $sku = $variant->get_sku();
-            $sku_value = ($sku && $sku !== '') ? strval($sku) : null;
-            
-            // Get barcode from _global_unique_id field
-            $barcode = $variant->get_meta('_global_unique_id') ?: null;
-            $barcode_value = ($barcode && $barcode !== '') ? strval($barcode) : null;
-            
-            // Build pricing array with milliseconds in timestamps
-            $now_millis = self::format_date_with_millis(null); // Current time with milliseconds
-            $pricing = array(
-                array(
-                    'uuid' => '',
-                    'currency_code' => $currency,
-                    'value' => floatval($price),
-                    'price' => floatval($price),
-                    'start_at' => $now_millis,
-                    'finish_at' => null,
-                )
-            );
-            
-            // Add sale price if exists
-            if ($sale_price > 0 && $sale_price < $regular_price) {
-                $date_on_sale_from = $variant->get_date_on_sale_from();
-                $date_on_sale_to = $variant->get_date_on_sale_to();
-                
-                // Format dates with milliseconds
-                $sale_from = $date_on_sale_from ? self::format_date_with_millis($date_on_sale_from) : $now_millis;
-                $sale_to = $date_on_sale_to ? self::format_date_with_millis($date_on_sale_to) : null;
-                
-                $pricing[] = array(
-                    'uuid' => '',
-                    'currency_code' => $currency,
-                    'value' => floatval($sale_price),
-                    'price' => floatval($sale_price),
-                    'start_at' => $sale_from,
-                    'finish_at' => $sale_to,
-                );
-            }
-            
-            // Get variant media
-            $variant_media = self::compose_variant_media_for_bus($variant);
-            
-            // Determine if this is the default variant (first variant with default name)
-            $is_default_variant = ($is_first && strtolower($variant->get_name()) === strtolower($product->get_name()));
-            
-            $variant_data = array(
-                'id' => 0,
-                'uuid' => '',
-                'sku' => $sku_value,
-                'barcode' => $barcode_value,
-                'name' => $is_default_variant ? strval($product->get_name()) : strval($variant->get_name()),
-                'is_main' => $is_first,
-                'system_default' => $is_default_variant,
-                'price' => floatval($price),
-                'value' => floatval($price),
-                'inventory_status' => $inventory_status,
-                'inventory_quantity' => $stock_quantity !== null ? intval($stock_quantity) : 0,
-                'continue_selling_out_of_stock' => $continue_selling,
-                'item_type' => 'P',
-                'pricing' => $pricing,
-                'external_ids' => array(
-                    array(
-                        'platform_id' => 2,
-                        'external_id' => intval($variant->get_id()),
-                        'external_id_source_field' => 'id'
-                    )
-                ),
-                'media_to_handle' => $variant_media,
-                'properties_to_handle' => $properties,
-                'options' => $options_array,
-                'created_at' => self::format_date_with_millis($variant->get_date_created()),
-                'updated_at' => self::format_date_with_millis($variant->get_date_modified()),
-                'deleted_at' => null,
-                'is_deleted' => false,
-            );
-            
-            $variants[] = $variant_data;
-            $is_first = false;
-        }
-        
-        return $variants;
-    }
-
-    /**
-     * Format date with milliseconds to match Shopify format (e.g., "2025-10-26T21:11:31.000Z")
-     *
-     * @param WC_DateTime|null $date
-     * @return string
-     */
-    private static function format_date_with_millis($date)
-    {
-        if ($date && $date instanceof WC_DateTime) {
-            // WC_DateTime doesn't have millisecond precision, so use 000
-            // Format: YYYY-MM-DDTHH:mm:ss.000Z
-            return $date->date('Y-m-d\TH:i:s') . '.000Z';
-        }
-        // Default to current time with milliseconds from microtime
-        $microtime = microtime(true);
-        $seconds = floor($microtime);
-        $millis = str_pad(intval(($microtime - $seconds) * 1000), 3, '0', STR_PAD_LEFT);
-        return gmdate('Y-m-d\TH:i:s', $seconds) . '.' . $millis . 'Z';
-    }
-
-    /**
-     * Compose variant media for bus (media_to_handle format for variants)
-     * Returns array of media objects with {url, mimetype, name}
-     *
-     * @param WC_Product $variant
-     * @return array
-     */
-    private static function compose_variant_media_for_bus($variant)
-    {
-        $media = array();
-        
-        if ($variant->get_image_id()) {
-            $image_id = $variant->get_image_id();
-            $image_url = wp_get_attachment_url($image_id);
-            if ($image_url) {
-                $jpg_url = strtok($image_url, '?'); // Remove query params
-                $extension = strtolower(pathinfo($jpg_url, PATHINFO_EXTENSION));
-                $allowed_extensions = array('jpg', 'jpeg', 'png', 'gif', 'webp');
-                
-                if (in_array($extension, $allowed_extensions)) {
-                    $name = basename($jpg_url) ?: "image_{$image_id}.{$extension}";
-                    // Use image/jpg for jpg files to match Shopify format
-                    $mimetype = ($extension === 'jpg' || $extension === 'jpeg') ? 'image/jpg' : "image/{$extension}";
-                    
-                    $media[] = array(
-                        'url' => strval($jpg_url),
-                        'mimetype' => $mimetype,
-                        'name' => $name,
-                    );
-                }
-            }
-        }
-        
-        return $media;
-    }
-
-    /**
-     * Legacy method for getting product images
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_product_images($product)
-    {
-        return array_map(function($img) {
-            return $img['src'];
-        }, self::get_product_images_complete($product));
-    }
-
-    /**
-     * Legacy method for getting product attributes
-     *
-     * @param WC_Product $product
-     * @return array
-     */
-    private static function get_product_attributes($product)
-    {
-        return self::get_product_attributes_complete($product);
-    }
-
-    // ── Product Sync Webhook Callbacks ──────────────────────────────
-
-    /**
-     * Send a single product to the PayPlus gateway in Commerce Format.
-     *
-     * @param int    $product_id    WooCommerce product (or parent) ID.
-     * @param string $endpoint_path e.g. '/products/create', '/products/update', '/products/delete'.
-     * @param array  $exclude_variation_ids Variation IDs to exclude from the payload.
-     */
-    private static function send_single_product($product_id, $endpoint_path, $exclude_variation_ids = array())
-    {
-        $product = wc_get_product($product_id);
-        if (!$product) {
-            return;
-        }
-
-        $options   = get_option('woocommerce_payplus-payment-gateway_settings');
-        $testMode  = isset($options['api_test_mode']) && $options['api_test_mode'] === 'yes';
-        $apiKey    = $testMode ? (isset($options['dev_api_key']) ? $options['dev_api_key'] : '') : (isset($options['api_key']) ? $options['api_key'] : '');
-        $secretKey = $testMode ? (isset($options['dev_secret_key']) ? $options['dev_secret_key'] : '') : (isset($options['secret_key']) ? $options['secret_key'] : '');
-        $pageUid   = $testMode
-            ? (isset($options['dev_payment_page_id']) ? $options['dev_payment_page_id'] : '')
-            : (isset($options['payment_page_id']) ? $options['payment_page_id'] : '');
-
-        $company = array(
-            'id' => self::get_site_uid(),
-        );
-
-        $commerce_data = self::transform_to_commerce_format($product, $company, $exclude_variation_ids);
-
-        $payload = array(
-            'payment_page_uid' => $pageUid,
-            'products'         => array($commerce_data),
-        );
-
-        $url  = 'https://eg.invoiceplus.co.il/v1/wc-hooks' . $endpoint_path;
-        $args = array(
-            'body'      => wp_json_encode($payload, JSON_UNESCAPED_UNICODE),
-            'timeout'   => 0.01,
-            'blocking'  => false,
-            'headers'   => array(
-                'domain'        => home_url(),
-                'Content-Type'  => 'application/json',
-                'Authorization' => '{"api_key":"' . $apiKey . '","secret_key":"' . $secretKey . '"}',
-            ),
-        );
-
-        wp_remote_post($url, $args);
-
-        $logger = wc_get_logger();
-        $logger->info(
-            sprintf('Product webhook — %s #%d to %s', $endpoint_path, $product_id, $url),
-            array('source' => 'payplus-product-syncer')
-        );
-    }
-
-    /**
-     * Resolve a product ID to its parent if it is a variation.
-     *
-     * @param  int $product_id
-     * @return int The parent product ID, or the same ID if not a variation.
-     */
-    private static function resolve_parent_id($product_id)
-    {
-        $product = wc_get_product($product_id);
-        if ($product && $product->is_type('variation')) {
-            return $product->get_parent_id();
-        }
-        return $product_id;
-    }
-
-    public static function on_product_created($product_id)
-    {
-        $product = wc_get_product($product_id);
-        if (!$product || $product->is_type('variation')) {
-            return;
-        }
-        self::send_single_product($product_id, '/products/create');
-    }
-
-    public static function on_product_updated($product_id)
-    {
-        $product = wc_get_product($product_id);
-        if (!$product || $product->is_type('variation')) {
-            return;
-        }
-
-        $key = 'update_' . $product_id;
-        if (isset(self::$sent_product_ids[$key])) {
-            return;
-        }
-        self::$sent_product_ids[$key] = true;
-
-        self::send_single_product($product_id, '/products/update');
-    }
-
-    public static function on_product_trashed($post_id)
-    {
-        if (get_post_type($post_id) !== 'product') {
-            return;
-        }
-        self::send_single_product($post_id, '/products/delete');
-    }
-
-    public static function on_variation_deleted($post_id)
-    {
-        if (get_post_type($post_id) !== 'product_variation') {
-            return;
-        }
-
-        $parent_id = wp_get_post_parent_id($post_id);
-        if (!$parent_id) {
-            return;
-        }
-
-        $key = 'update_' . $parent_id;
-        if (isset(self::$sent_product_ids[$key])) {
-            return;
-        }
-        self::$sent_product_ids[$key] = true;
-
-        self::send_single_product($parent_id, '/products/update', array(intval($post_id)));
-    }
-
-    public static function set_order_stock_context($order)
-    {
-        if ($order instanceof WC_Order) {
-            self::$order_stock_context = $order->get_id();
-        } elseif (is_numeric($order)) {
-            self::$order_stock_context = intval($order);
-        }
-    }
-
-    public static function on_product_stock_changed($product)
-    {
-        if (self::$skip_stock_sync) {
-            return;
-        }
-
-        $product_id = $product->get_id();
-
-        $key = 'stock_' . $product_id;
-        if (isset(self::$sent_product_ids[$key])) {
-            return;
-        }
-        self::$sent_product_ids[$key] = true;
-
-        self::send_inventory_update($product);
-    }
-
-    public static function on_variation_stock_changed($variation)
-    {
-        if (self::$skip_stock_sync) {
-            return;
-        }
-
-        $variation_id = $variation->get_id();
-
-        $key = 'stock_' . $variation_id;
-        if (isset(self::$sent_product_ids[$key])) {
-            return;
-        }
-        self::$sent_product_ids[$key] = true;
-
-        self::send_inventory_update($variation);
-    }
-
-    /**
-     * Send a lightweight inventory update to the gateway.
-     * POST /v1/wc-hooks/inventory/update
-     *
-     * @param WC_Product $product The product or variation whose stock changed.
-     */
-    private static function send_inventory_update($product)
-    {
-        $product_id     = $product->get_id();
-        $parent_id      = $product->get_parent_id();
-        $stock_quantity = $product->get_stock_quantity();
-
-        $options   = get_option('woocommerce_payplus-payment-gateway_settings');
-        $testMode  = isset($options['api_test_mode']) && $options['api_test_mode'] === 'yes';
-        $apiKey    = $testMode ? (isset($options['dev_api_key']) ? $options['dev_api_key'] : '') : (isset($options['api_key']) ? $options['api_key'] : '');
-        $secretKey = $testMode ? (isset($options['dev_secret_key']) ? $options['dev_secret_key'] : '') : (isset($options['secret_key']) ? $options['secret_key'] : '');
-        $pageUid   = $testMode
-            ? (isset($options['dev_payment_page_id']) ? $options['dev_payment_page_id'] : '')
-            : (isset($options['payment_page_id']) ? $options['payment_page_id'] : '');
-
-        $payload = array(
-            'payment_page_uid' => $pageUid,
-            'company_id'       => self::get_site_uid(),
-            'parent_id'        => strval($parent_id ? $parent_id : $product_id),
-            'external_id'      => strval($product_id),
-            'stock_quantity'   => $stock_quantity !== null ? intval($stock_quantity) : 0,
-            'source_type'      => self::$order_stock_context ? 'order' : 'manual_adjustment',
-        );
-
-        if (self::$order_stock_context) {
-            $payload['order_id'] = self::$order_stock_context;
-        }
-
-        $url  = 'https://eg.invoiceplus.co.il/v1/wc-hooks/inventory/update';
-        $args = array(
-            'body'      => wp_json_encode($payload, JSON_UNESCAPED_UNICODE),
-            'timeout'   => 0.01,
-            'blocking'  => false,
-            'headers'   => array(
-                'domain'        => home_url(),
-                'Content-Type'  => 'application/json',
-                'Authorization' => '{"api_key":"' . $apiKey . '","secret_key":"' . $secretKey . '"}',
-            ),
-        );
-
-        wp_remote_post($url, $args);
-
-        $logger = wc_get_logger();
-        $logger->info(
-            sprintf('Inventory webhook — #%d stock_quantity=%s to %s', $product_id, ($stock_quantity !== null ? $stock_quantity : 'null'), $url),
-            array('source' => 'payplus-product-syncer')
-        );
-    }
 }
-
