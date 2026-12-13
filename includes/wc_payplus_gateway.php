@@ -4154,8 +4154,9 @@ class WC_PayPlus_Gateway extends WC_Payment_Gateway_CC
         ) {
             wc_get_container()->get(\Automattic\WooCommerce\Caches\OrderCache::class)->remove($order_id);
         }
+        // HPOS data caching keeps order rows in the "orders_data" group; only the data store clears it.
         $dataStore = WC_Data_Store::load('order');
-        if (is_callable([$dataStore->get_current_class_name(), 'clear_cached_data'])) {
+        if (method_exists($dataStore, 'has_callable') && $dataStore->has_callable('clear_cached_data')) {
             $dataStore->clear_cached_data([$order_id]);
         }
         return wc_get_order($order_id);

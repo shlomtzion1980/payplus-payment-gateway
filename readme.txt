@@ -4,7 +4,7 @@ Tags: Woocommerce Payment Gateway, Credit Cards, Charges and Refunds, Subscripti
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 8.3.7
+Stable tag: 8.3.8
 PlugIn URL: https://www.payplus.co.il/wordpress
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -89,6 +89,8 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 == 8.3.8  - 13-12-2026 =
 
 - Security  - Payment return URL: the redirect to the order-received page includes the order key only when the request belongs to the order. Other requests are asked to verify the order email before order details are shown. (Reported by Mike Reavey)
+- Fix       - "Prevent duplicate payment complete": with WooCommerce HPOS Data Caching enabled, a second request no longer completes an order that was already paid.
+- Feature   - Product Syncer replaced by the PayPlus App Integration: connect with your API keys, choose webhooks, and sync products, categories and stock with PayPlus (batched export for "Sync now").
 
 == 8.3.7  - 08-12-2026 =
 

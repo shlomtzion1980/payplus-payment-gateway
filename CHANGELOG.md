@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 ## [8.3.8]  - 12-13-2026 - (Craft)
 
 - Security  - Payment return URL (`?wc-api=payplus_gateway`): the redirect to the order-received page includes the order key only when the request belongs to the order (a per-order return token on the plugin's success URL, the checkout session, the logged-in customer, or a payment page created for that order). Other requests are sent to the order-received page without the key, so WooCommerce asks for the order email before showing order details. Payment handling, statuses, hooks and emails are unchanged. (Reported by Mike Reavey)
+- Fix       - "Prevent duplicate payment complete": the order re-read after the status lock now also clears WooCommerce's HPOS Data Caching copy (`orders_data`), so a second request (e.g. callback and Hosted Fields completion arriving together) sees the order is already paid and no longer runs `payment_complete()` a second time. Stores without HPOS Data Caching are unaffected.
+- Feature   - Product Syncer replaced by the PayPlus App Integration: Connect logs in with the plugin's API key and secret key, installs the app and registers the selected webhooks; "Sync now" from PayPlus builds a batched export file in `uploads/payplus-syncer/`, sends its link to PayPlus and deletes it once PayPlus finishes; catalog and stock changes are sent automatically. Every login, API call and incoming request is logged.
 
 ## [8.3.7]  - 12-08-2026 - (Lights)
 
