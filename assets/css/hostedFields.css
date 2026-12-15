@@ -12796,3 +12796,24 @@ textarea {
     cursor: not-allowed;
 }
 
+/* Themes such as Storefront set img { display: block }, which stacks the card icons. */
+.pp_iframe_h .creditCards {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+}
+
+.pp_iframe_h .creditCards img.hf-image {
+    display: inline-block;
+    width: auto;
+    margin: 0;
+}
+
+@media screen and (max-width: 553px) {
+    .pp_iframe_h .creditCards {
+        justify-content: center;
+    }
+}
+
