@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.3.9]  - 12-16-2026 - (Play)
+
+- Fix       - Blocks checkout: billing details typed or autofilled right after the checkout loads are no longer erased. The payment-method sync used for the J5 "Weight Estimate" fee now runs only on stores that use that fee, and refreshes the totals only when the fee line has to appear or disappear, sending the address as typed instead of reloading it from the server.
+
 ## [8.3.8]  - 12-13-2026 - (Craft)
 
 - Security  - Payment return URL (`?wc-api=payplus_gateway`): the redirect to the order-received page includes the order key only when the request belongs to the order (a per-order return token on the plugin's success URL, the checkout session, the logged-in customer, or a payment page created for that order). Other requests are sent to the order-received page without the key, so WooCommerce asks for the order email before showing order details. Payment handling, statuses, hooks and emails are unchanged. (Reported by Mike Reavey)

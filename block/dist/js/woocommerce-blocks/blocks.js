@@ -255,14 +255,54 @@ if (isCheckout || hasOrder) {
     // Watch for payment-method changes in Blocks checkout.  When the
     // customer picks a different gateway we update chosen_payment_method
     // in the WC session so woocommerce_cart_calculate_fees can decide
-    // whether to add the Weight Estimate fee, then invalidate the cart
-    // so totals refresh.  Also fires once on initial load so the session
-    // is in sync with the auto-selected method after a page reload.
+    // whether to add the Weight Estimate fee, then refresh the cart only
+    // when the fee line has to appear or disappear.  Also fires once on
+    // initial load so the session is in sync with the auto-selected method.
+    // A plain cart reload would bring back the server's address and wipe
+    // what the customer is typing, so the refresh pushes the typed address
+    // instead, and nothing runs at all when the fee is not used.
     // -------------------------------------------------------------------
     (function () {
+        if (!payPlusGateWay.weightEstimateActive) return;
         var CART_KEY = window.wc.wcBlocksData.CART_STORE_KEY;
+        var cartSelect = wp.data.select(CART_KEY);
         var lastMethod = null;
         var synced = false;
+
+        function plainText(html) {
+            var el = document.createElement('textarea');
+            el.innerHTML = String(html || '');
+            return el.value.trim();
+        }
+
+        function cartHasFee() {
+            try {
+                var feeName = plainText(payPlusGateWay.weightEstimateFeeName);
+                var fees = cartSelect.getCartData().fees || [];
+                return fees.some(function (fee) { return fee && plainText(fee.name) === feeName; });
+            } catch (e) {
+                return false;
+            }
+        }
+
+        function refreshCart(tries) {
+            try {
+                if (cartSelect.isCustomerDataUpdating && cartSelect.isCustomerDataUpdating() && tries < 20) {
+                    setTimeout(function () { refreshCart(tries + 1); }, 250);
+                    return;
+                }
+                var cartDispatch = wp.data.dispatch(CART_KEY);
+                if (typeof cartDispatch.updateCustomerData === 'function' && cartSelect.getCustomerData) {
+                    var customer = cartSelect.getCustomerData();
+                    cartDispatch.updateCustomerData({
+                        billing_address: customer.billingAddress,
+                        shipping_address: customer.shippingAddress
+                    });
+                } else {
+                    cartDispatch.invalidateResolutionForStoreSelector('getCartData');
+                }
+            } catch (ignore) {}
+        }
 
         function syncMethod(method) {
             var ajaxUrl = payPlusGateWay.ajax_url || (window.payplus_script && window.payplus_script.ajax_url);
@@ -278,9 +318,10 @@ if (isCheckout || hasOrder) {
                     payment_method: method
                 },
                 success: function () {
-                    try {
-                        wp.data.dispatch(CART_KEY).invalidateResolutionForStoreSelector('getCartData');
-                    } catch (ignore) {}
+                    var wantsFee = method.indexOf('payplus-payment-gateway') === 0;
+                    if (wantsFee !== cartHasFee()) {
+                        refreshCart(0);
+                    }
                 }
             });
         }
