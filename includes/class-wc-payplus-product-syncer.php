@@ -316,6 +316,32 @@ class WC_PayPlus_Product_Syncer
         return $data;
     }
 
+    /**
+     * Whole incoming body for the log, with customer and card details masked.
+     */
+    private static function loggable_incoming_body($raw)
+    {
+        $json = json_decode((string) $raw, true);
+        if (!is_array($json)) {
+            return self::trunc($raw, 2000);
+        }
+        return self::trunc(wp_json_encode(self::mask_event_pii($json)), 50000);
+    }
+
+    private static function mask_event_pii($data)
+    {
+        foreach ($data as $key => $value) {
+            if ($key === 'card_information' && is_array($value)) {
+                $data[$key] = array('four_digits' => $value['four_digits'] ?? null);
+            } elseif (is_array($value)) {
+                $data[$key] = self::mask_event_pii($value);
+            } elseif (is_string($value) && $value !== '' && in_array($key, array('customer_email', 'email', 'phone', 'vat_number', 'card_holder_name', 'street', 'house_number', 'apartment', 'entrance'), true)) {
+                $data[$key] = self::mask_value($value);
+            }
+        }
+        return $data;
+    }
+
     private static function mask_value($value)
     {
         $len = strlen($value);
@@ -552,7 +578,7 @@ class WC_PayPlus_Product_Syncer
             $remote_ip,
             $timestamp === '' ? '(missing)' : $timestamp,
             $hmac === '' ? '(missing)' : substr($hmac, 0, 8) . '...',
-            self::trunc($request->get_body(), 1000)
+            self::loggable_incoming_body($request->get_body())
         ));
 
         $reason = '';
@@ -658,7 +684,18 @@ class WC_PayPlus_Product_Syncer
     }
 
     /**
-     * App events (INVENTORY / ORDER / TRANSACTION). Only INVENTORY changes anything in WooCommerce.
+     * Where WooCommerce stock changes come from: PayPlus stock events (default) or PayPlus transactions.
+     * Only one source is applied, so a sale is never counted twice.
+     *
+     * @return string 'inventory' | 'transactions'
+     */
+    private static function get_stock_source()
+    {
+        return get_option('payplus_syncer_stock_source', 'inventory') === 'transactions' ? 'transactions' : 'inventory';
+    }
+
+    /**
+     * App events (INVENTORY / ORDER / TRANSACTION). Stock changes come from INVENTORY or TRANSACTION, per the stock source setting.
      */
     public static function rest_events(WP_REST_Request $request)
     {
@@ -684,8 +721,15 @@ class WC_PayPlus_Product_Syncer
         }
         set_transient($key, 1, DAY_IN_SECONDS);
 
+        $source = self::get_stock_source();
         if ($event === 'INVENTORY_CHANGED' && !empty($body['items']) && is_array($body['items'])) {
-            self::apply_inventory_event($body);
+            if ($source === 'inventory') {
+                self::apply_inventory_event($body);
+            } else {
+                self::log('info', 'Event ' . $event . ' ' . $event_id . ' not applied: stock is updated from transactions.');
+            }
+        } elseif (strpos($event, 'TRANSACTION_') === 0 && $source === 'transactions') {
+            self::apply_transaction_event($body, $event_id);
         } else {
             self::log('info', 'Event received (not applied): ' . $event . ' ' . $event_id);
         }
@@ -714,6 +758,155 @@ class WC_PayPlus_Product_Syncer
             self::$skip_stock_sync = false;
             self::log('info', sprintf('Inventory %s: #%d delta %d', $reason, $pid, $delta));
         }
+    }
+
+    /**
+     * A successful PayPlus sale lowers stock, a refund raises it. Sales of this store's own
+     * WooCommerce orders are skipped: WooCommerce already changed their stock.
+     *
+     * @param array  $body
+     * @param string $event_id
+     */
+    private static function apply_transaction_event($body, $event_id)
+    {
+        $tx     = isset($body['transaction']) && is_array($body['transaction']) ? $body['transaction'] : array();
+        $data   = isset($body['data']) && is_array($body['data']) ? $body['data'] : array();
+        $type   = strtolower(sanitize_text_field((string) ($body['transaction_type'] ?? '')));
+        $uid    = sanitize_text_field((string) ($tx['uid'] ?? ''));
+        $status = sanitize_text_field((string) ($tx['status_code'] ?? ''));
+        $items  = isset($data['items']) && is_array($data['items']) ? $data['items'] : array();
+        $label  = 'Transaction ' . ($type !== '' ? $type : '?') . ' ' . ($uid !== '' ? $uid : $event_id);
+
+        if (!in_array($type, array('charge', 'refund'), true)) {
+            self::log('info', $label . ': not a charge or refund - stock unchanged.');
+            return;
+        }
+        if ($status !== '000' || $uid === '') {
+            self::log('info', $label . ': not successful (status ' . $status . ') - stock unchanged.');
+            return;
+        }
+        if (!$items) {
+            self::log('info', $label . ': no items - stock unchanged.');
+            return;
+        }
+        $order_id = self::store_order_for_transaction($tx);
+        if ($order_id) {
+            self::log('info', $label . ': belongs to WooCommerce order #' . $order_id . ' - stock already handled by WooCommerce.');
+            return;
+        }
+
+        global $wpdb;
+        $lock = 'pp_syncer_tx_' . md5($uid);
+        if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 10)', $lock)) !== 1) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+            self::log('error', $label . ': busy (another request is applying it) - skipped.');
+            return;
+        }
+        $applied = (array) get_option('payplus_syncer_applied_tx', array());
+        if (in_array($uid, $applied, true)) {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock)); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+            self::log('info', $label . ': already applied - skipped.');
+            return;
+        }
+
+        $direction = $type === 'refund' ? 'increase' : 'decrease';
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $name = sanitize_text_field((string) ($item['name'] ?? ''));
+            $qty  = abs((int) ($item['quantity'] ?? 0));
+            if ($qty === 0) {
+                continue;
+            }
+            $product = self::find_product_for_item($item);
+            if (!$product) {
+                self::log('info', sprintf('%s: line "%s" x%d not matched to a product (external ids / SKU / barcode) - skipped.', $label, $name, $qty));
+                continue;
+            }
+            if (!$product->managing_stock()) {
+                self::log('info', sprintf('%s: line "%s" -> #%d does not manage stock - skipped.', $label, $name, $product->get_id()));
+                continue;
+            }
+            self::$skip_stock_sync = true;
+            $new_stock = wc_update_product_stock($product, $qty, $direction);
+            self::$skip_stock_sync = false;
+            self::log('info', sprintf('%s: #%d %s %d (now %s).', $label, $product->get_id(), $direction, $qty, $new_stock === false ? '?' : (string) $new_stock));
+        }
+
+        $applied[] = $uid;
+        self::update_secret_option('payplus_syncer_applied_tx', array_slice($applied, -1000));
+        $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock)); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+    }
+
+    /**
+     * WooCommerce order of this store that a PayPlus transaction belongs to (0 when none):
+     * more_info carries our order id (subscriptions: WP_SUB_{id}), or the page / transaction is saved on an order.
+     *
+     * @param array $tx
+     * @return int
+     */
+    private static function store_order_for_transaction($tx)
+    {
+        $more_info = preg_replace('/^WP_SUB_/', '', trim((string) ($tx['more_info'] ?? '')));
+        $order_id  = WC_PayPlus_Statics::order_id_from_more_info($more_info);
+        if ($order_id && wc_get_order($order_id)) {
+            return $order_id;
+        }
+        $lookups = array(
+            'payplus_page_request_uid' => (string) ($tx['payment_page_request_uid'] ?? ''),
+            'payplus_transaction_uid'  => (string) ($tx['uid'] ?? ''),
+        );
+        foreach ($lookups as $meta_key => $value) {
+            $value = sanitize_text_field($value);
+            if ($value === '') {
+                continue;
+            }
+            $ids = wc_get_orders(array(
+                'limit'      => 1,
+                'return'     => 'ids',
+                'type'       => 'shop_order',
+                'status'     => 'any',
+                'meta_query' => array(array('key' => $meta_key, 'value' => $value)), // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+            ));
+            if ($ids) {
+                return (int) $ids[0];
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Product for a transaction line: our ids first (sent as external ids), then SKU, then barcode (GTIN).
+     *
+     * @param array $item
+     * @return WC_Product|null
+     */
+    private static function find_product_for_item($item)
+    {
+        foreach (array('external_variant_id', 'external_product_id') as $key) {
+            $id = absint($item[$key] ?? 0);
+            if ($id) {
+                $product = wc_get_product($id);
+                if ($product) {
+                    return $product;
+                }
+            }
+        }
+        $sku = sanitize_text_field((string) ($item['sku'] ?? ''));
+        if ($sku !== '') {
+            $id = wc_get_product_id_by_sku($sku);
+            if ($id) {
+                return wc_get_product($id) ?: null;
+            }
+        }
+        $barcode = sanitize_text_field((string) ($item['barcode'] ?? ''));
+        if ($barcode !== '' && function_exists('wc_get_product_id_by_global_unique_id')) {
+            $id = wc_get_product_id_by_global_unique_id($barcode);
+            if ($id) {
+                return wc_get_product($id) ?: null;
+            }
+        }
+        return null;
     }
 
     /* ------------------------------------------------------------------
@@ -1607,6 +1800,11 @@ class WC_PayPlus_Product_Syncer
 
         $webhooks = isset($_POST['app_webhooks']) ? array_map('sanitize_text_field', (array) wp_unslash($_POST['app_webhooks'])) : array();
         $webhooks = array_values(array_intersect(array_keys(self::app_webhook_actions()), $webhooks));
+        $stock_source = isset($_POST['stock_source']) && sanitize_text_field(wp_unslash($_POST['stock_source'])) === 'transactions' ? 'transactions' : 'inventory';
+        if (get_option('payplus_syncer_stock_source', 'inventory') !== $stock_source) {
+            self::log('info', 'Stock source changed to: ' . $stock_source);
+        }
+        self::update_secret_option('payplus_syncer_stock_source', $stock_source);
 
         self::update_secret_option('payplus_syncer_app_key', $app_key);
         if ($secret !== '') { // blank keeps the stored secret
@@ -1674,9 +1872,9 @@ class WC_PayPlus_Product_Syncer
     private static function app_webhook_actions()
     {
         return array(
-            'INVENTORY'   => __('Stock changes (INVENTORY) - applied to WooCommerce stock', 'payplus-payment-gateway'),
+            'INVENTORY'   => __('Stock changes (INVENTORY) - applied to WooCommerce stock when "Update stock from" is Stock events', 'payplus-payment-gateway'),
             'ORDER'       => __('Paid and refunded orders (ORDER) - logged only', 'payplus-payment-gateway'),
-            'TRANSACTION' => __('Transactions (TRANSACTION) - logged only', 'payplus-payment-gateway'),
+            'TRANSACTION' => __('Transactions (TRANSACTION) - applied to WooCommerce stock when "Update stock from" is Transactions', 'payplus-payment-gateway'),
         );
     }
 
@@ -1955,6 +2153,7 @@ class WC_PayPlus_Product_Syncer
         $company     = (string) get_option('payplus_syncer_company_uuid', '');
         $auto_sync   = get_option('payplus_syncer_auto_sync', 'no');
         $selected_hooks = self::get_selected_app_webhooks();
+        $stock_source   = self::get_stock_source();
 
         $js = 'jQuery(function($){'
             . 'var nonce=' . wp_json_encode(wp_create_nonce('payplus_product_sync')) . ';'
@@ -1964,7 +2163,7 @@ class WC_PayPlus_Product_Syncer
             . '$s.css("color",r&&r.success?"green":"#b32d2e").text(t);'
             . 'if(r&&r.success&&action!=="payplus_syncer_save_settings"&&action!=="payplus_syncer_sync_all"&&action!=="payplus_syncer_toggle_auto_sync"){setTimeout(function(){location.reload();},1500);}'
             . '}).fail(function(x){$s.css("color","#b32d2e").text("HTTP "+x.status+" "+x.statusText);}).always(function(){if(btn){btn.prop("disabled",false);}});}'
-            . '$("#payplus-syncer-save").on("click",function(){var hooks=$(".payplus-syncer-hook:checked").map(function(){return this.value;}).get();call("payplus_syncer_save_settings",{app_key:$("#payplus-syncer-app-key").val(),app_secret:$("#payplus-syncer-app-secret").val(),app_webhooks:hooks},$(this));});'
+            . '$("#payplus-syncer-save").on("click",function(){var hooks=$(".payplus-syncer-hook:checked").map(function(){return this.value;}).get();call("payplus_syncer_save_settings",{app_key:$("#payplus-syncer-app-key").val(),app_secret:$("#payplus-syncer-app-secret").val(),app_webhooks:hooks,stock_source:$("input[name=payplus-syncer-stock-source]:checked").val()},$(this));});'
             . '$("#payplus-syncer-connect").on("click",function(){call("payplus_syncer_connect",{},$(this));});'
             . '$("#payplus-syncer-disconnect").on("click",function(){if(confirm(' . wp_json_encode(__('Disconnect the Product Syncer from PayPlus?', 'payplus-payment-gateway')) . ')){call("payplus_syncer_disconnect",{},$(this));}});'
             . '$("#payplus-syncer-force").on("click",function(){if(confirm(' . wp_json_encode(__('Clear the local connection without notifying PayPlus?', 'payplus-payment-gateway')) . ')){call("payplus_syncer_force_disconnect",{},$(this));}});'
@@ -2011,6 +2210,23 @@ class WC_PayPlus_Product_Syncer
                                 __('Registered with PayPlus on connect (or on save when connected), sent to %s. These webhooks belong to the app: use them only when this app key is not shared with other stores.', 'payplus-payment-gateway'),
                                 self::events_url()
                             )); ?></p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><?php echo esc_html__('Update stock from', 'payplus-payment-gateway'); ?></th>
+                        <td>
+                            <label style="display:block;margin-bottom:6px;">
+                                <input type="radio" name="payplus-syncer-stock-source" value="inventory" <?php checked($stock_source, 'inventory'); ?>>
+                                <?php echo esc_html__('Stock events (INVENTORY_CHANGED)', 'payplus-payment-gateway'); ?>
+                            </label>
+                            <label style="display:block;margin-bottom:6px;">
+                                <input type="radio" name="payplus-syncer-stock-source" value="transactions" <?php checked($stock_source, 'transactions'); ?>>
+                                <?php echo esc_html__('Transactions (successful sales lower stock, refunds raise it)', 'payplus-payment-gateway'); ?>
+                            </label>
+                            <p class="description"><?php echo esc_html__('Only the selected source changes WooCommerce stock, so a sale is never counted twice. Payments of your own WooCommerce orders are always skipped (WooCommerce already handles their stock). Transaction lines are matched by external ids, then SKU, then barcode (GTIN).', 'payplus-payment-gateway'); ?></p>
+                            <?php if ($stock_source === 'transactions' && !in_array('TRANSACTION', $selected_hooks, true)) : ?>
+                                <p style="color:#b32d2e;"><?php echo esc_html__('Select the Transactions (TRANSACTION) event above, otherwise PayPlus will not send sales to this store.', 'payplus-payment-gateway'); ?></p>
+                            <?php endif; ?>
                         </td>
                     </tr>
                 </table>
