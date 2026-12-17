@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 ## [8.3.9]  - 12-16-2026 - (Play)
 
 - Fix       - Blocks checkout: billing details typed or autofilled right after the checkout loads are no longer erased. The payment-method sync used for the J5 "Weight Estimate" fee now runs only on stores that use that fee, and refreshes the totals only when the fee line has to appear or disappear, sending the address as typed instead of reloading it from the server.
+- Tweak     - WooCommerce compatibility: declared support for High-Performance Order Storage (HPOS) and the Cart & Checkout blocks, and restored the `WC requires at least` / `WC tested up to` headers (tested up to WooCommerce 11.3).
+- Fix       - Admin settings: prevented a possible PHP fatal error ("Cannot redeclare payplus_hide()") when more than one PayPlus gateway's settings are rendered in the same request.
+- Tweak     - The admin "ID \ VAT Number" order field is saved through the HPOS-aware order meta handler.
 
 ## [8.3.8]  - 12-13-2026 - (Craft)
 

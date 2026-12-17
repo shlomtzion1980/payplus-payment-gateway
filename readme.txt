@@ -89,6 +89,9 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 == 8.3.9  - 16-12-2026 =
 
 - Fix       - Blocks checkout: billing details typed or autofilled right after the checkout loads are no longer erased.
+- Tweak     - WooCommerce compatibility: declared support for HPOS and the Cart & Checkout blocks, tested up to WooCommerce 11.3.
+- Fix       - Admin settings: prevented a possible PHP fatal error when more than one PayPlus gateway's settings are rendered in the same request.
+- Tweak     - The admin "ID \ VAT Number" order field is saved in an HPOS-compatible way.
 
 == 8.3.8  - 13-12-2026 =
 

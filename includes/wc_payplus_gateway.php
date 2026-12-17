@@ -1969,11 +1969,7 @@ class WC_PayPlus_Gateway extends WC_Payment_Gateway_CC
         echo "<h3 id='payplus-title-section'>" . esc_html($title) . "</h3>
                     <p>" . wp_kses_post($desc) . "</p>";
 
-        function payplus_hide($currentSection)
-        {
-            $hide = $currentSection === 'payplus-payment-gateway' ? 'hideIt' : null;
-            return $hide;
-        }
+        $hideClass = $currentSection === 'payplus-payment-gateway' ? 'hideIt' : '';
 
         $allowed_tags = array(
             'div' => array(
@@ -2280,7 +2276,7 @@ class WC_PayPlus_Gateway extends WC_Payment_Gateway_CC
         ));
 
         echo "<div id='settingsContainer'><div class='tab-section-payplus' id='tab-payplus-gateway' >
-                        <table class='form-table " . esc_attr(payplus_hide($currentSection)) . " fullWidth'>" . wp_kses($settings, $allowed_tags) . "</table>
+                        <table class='form-table " . esc_attr($hideClass) . " fullWidth'>" . wp_kses($settings, $allowed_tags) . "</table>
                     </div><div class='right-tab-section-payplus fullHeight hideIt'></div></div>
                     <div class='payplus-credit' style='left:20px;position: absolute; bottom: 0;'>" . wp_kses(
             $credit,

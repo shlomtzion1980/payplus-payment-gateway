@@ -8,6 +8,8 @@
  * Requires Plugins: woocommerce
  * Requires at least: 6.2
  * Requires PHP: 7.4
+ * WC requires at least: 8.5
+ * WC tested up to: 11.3
  * Author: PayPlus LTD
  * Author URI: https://www.payplus.co.il/
  * License: GPLv2 or later
@@ -21,6 +23,14 @@ define('PAYPLUS_PLUGIN_DIR', dirname(__FILE__));
 define('PAYPLUS_VERSION', '8.3.9');
 define('PAYPLUS_VERSION_DB', 'payplus_8_3_7');
 define('PAYPLUS_TABLE_PROCESS', 'payplus_payment_process');
+
+add_action('before_woocommerce_init', function () {
+    if (class_exists(\Automattic\WooCommerce\Utilities\FeaturesUtil::class)) {
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('custom_order_tables', __FILE__, true);
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('cart_checkout_blocks', __FILE__, true);
+    }
+});
+
 class WC_PayPlus
 {
     protected static $instance = null;

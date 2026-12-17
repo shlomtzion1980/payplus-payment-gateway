@@ -756,7 +756,10 @@ function payplus_checkout_field_update_order_meta($order_id)
     }
 
     if (isset($_POST['_billing_vat_number'])) {
-        update_post_meta($order_id, '_billing_vat_number', sanitize_text_field(wp_unslash($_POST['_billing_vat_number'])));
+        $order = wc_get_order($order_id);
+        if ($order) {
+            WC_PayPlus_Meta_Data::update_meta($order, ['_billing_vat_number' => sanitize_text_field(wp_unslash($_POST['_billing_vat_number']))]);
+        }
     }
 }
 
