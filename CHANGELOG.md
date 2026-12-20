@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.4.0]  - 12-20-2026 - (Donald)
+
+- Tweak     - Storefront performance: the Alertify script and stylesheet now load only on the classic checkout and order-pay pages, where the popup iFrame uses them, instead of on every page of the store (home, shop, product, cart and the Blocks checkout).
+
 ## [8.3.9]  - 12-16-2026 - (Play)
 
 - Fix       - Blocks checkout: billing details typed or autofilled right after the checkout loads are no longer erased. The payment-method sync used for the J5 "Weight Estimate" fee now runs only on stores that use that fee, and refreshes the totals only when the fee line has to appear or disappear, sending the address as typed instead of reloading it from the server.

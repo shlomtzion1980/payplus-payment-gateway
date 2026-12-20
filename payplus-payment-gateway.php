@@ -4,7 +4,7 @@
  * Plugin Name: PayPlus Payment Gateway
  * Description: Accept credit/debit card payments or other methods such as bit, Apple Pay, Google Pay in one page. Create digitally signed invoices & much more.
  * Plugin URI: https://www.payplus.co.il/wordpress
- * Version: 8.3.9
+ * Version: 8.4.0
  * Requires Plugins: woocommerce
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -20,7 +20,7 @@ defined('ABSPATH') or die('Hey, You can\'t access this file!'); // Exit if acces
 define('PAYPLUS_PLUGIN_URL', plugins_url('/', __FILE__));
 define('PAYPLUS_PLUGIN_URL_ASSETS_IMAGES', PAYPLUS_PLUGIN_URL . "assets/images/");
 define('PAYPLUS_PLUGIN_DIR', dirname(__FILE__));
-define('PAYPLUS_VERSION', '8.3.9');
+define('PAYPLUS_VERSION', '8.4.0');
 define('PAYPLUS_VERSION_DB', 'payplus_8_3_7');
 define('PAYPLUS_TABLE_PROCESS', 'payplus_payment_process');
 
@@ -2322,9 +2322,12 @@ body{
                     }
                 }
 
-                wp_enqueue_style('alertifycss', PAYPLUS_PLUGIN_URL . 'assets/css/alertify.min.css', array(), '1.14.0', 'all');
-                wp_register_script('alertifyjs', PAYPLUS_PLUGIN_URL . 'assets/js/alertify.min.js', array('jquery'), '1.14.0', true);
-                wp_enqueue_script('alertifyjs');
+                // Alertify is only used by the classic checkout script (popup iFrame), which also runs on order-pay.
+                if (is_checkout() && (is_wc_endpoint_url('order-pay') || !$this->is_block_based_checkout())) {
+                    wp_enqueue_style('alertifycss', PAYPLUS_PLUGIN_URL . 'assets/css/alertify.min.css', array(), '1.14.0', 'all');
+                    wp_register_script('alertifyjs', PAYPLUS_PLUGIN_URL . 'assets/js/alertify.min.js', array('jquery'), '1.14.0', true);
+                    wp_enqueue_script('alertifyjs');
+                }
             }
 
             public function is_block_based_checkout()
