@@ -360,11 +360,46 @@ jQuery(function ($) {
                 if (newStatus && newStatus !== initialStatus && newStatus !== "pending" && newStatus !== "failed" && newStatus !== "cancelled") {
                     rows.eq(index).css("background", "#e8f5e9");
                     box.find(".pp-try-all-status").remove();
-                    box.append('<p class="pp-try-all-status" style="margin:12px 0 0;color:#46b450;font-weight:bold;">PRUID #' + (index + 1) + ' matched! Order status: ' + newStatus + '. Reloading...</p>');
+                    box.append($('<p class="pp-try-all-status" style="margin:12px 0 0;color:#46b450;font-weight:bold;"></p>').text('PRUID #' + (index + 1) + ' matched! Order status: ' + newStatus + '. Reloading...'));
                     setTimeout(function () { location.reload(); }, 1500);
                 } else {
                     rows.eq(index).css("background", "#ffebee");
                     payplusTryAllPruids(history, orderId, index + 1, box, overlay, initialStatus);
+                }
+            });
+        });
+    }
+
+    function payplusUsePruid(uid, index, orderId, box) {
+        var rows = box.find("tbody tr");
+        var initialStatus = ($("#order_status").val() || "").replace("wc-", "");
+        box.find("button").prop("disabled", true);
+        rows.css("background", "");
+        rows.eq(index).css("background", "#fff8e1");
+        box.find(".pp-try-all-status").remove();
+        box.append($('<p class="pp-try-all-status" style="margin:12px 0 0;color:#666;"></p>').text("Checking #" + (index + 1) + "..."));
+
+        $.post(ajaxurl, {
+            action: "payplus_ipn",
+            payment_request_uid: uid,
+            order_id: orderId,
+            _ajax_nonce: payplus_script_admin.payplusCustomAction,
+        }).always(function () {
+            $.post(ajaxurl, {
+                action: "payplus_check_order_status",
+                order_id: orderId,
+                _ajax_nonce: payplus_script_admin.payplusCustomAction,
+            }, function (statusResponse) {
+                var newStatus = statusResponse && statusResponse.data && statusResponse.data.status;
+                box.find(".pp-try-all-status").remove();
+                if (newStatus && newStatus !== initialStatus && newStatus !== "pending" && newStatus !== "failed" && newStatus !== "cancelled") {
+                    rows.eq(index).css("background", "#e8f5e9");
+                    box.append($('<p class="pp-try-all-status" style="margin:12px 0 0;color:#46b450;font-weight:bold;"></p>').text("PRUID #" + (index + 1) + " approved! Order status: " + newStatus + ". Reloading..."));
+                    setTimeout(function () { location.reload(); }, 1500);
+                } else {
+                    rows.eq(index).css("background", "#ffebee");
+                    box.append($('<p class="pp-try-all-status" style="margin:12px 0 0;color:#d63638;font-weight:bold;"></p>').text("PRUID #" + (index + 1) + ": no approved payment found. The order was not changed (status: " + (newStatus || initialStatus || "unknown") + ")."));
+                    box.find("button").prop("disabled", false);
                 }
             });
         });
@@ -399,19 +434,19 @@ jQuery(function ($) {
         var tbody = $('<tbody></tbody>');
         for (var i = 0; i < history.length; i++) {
             var entry = history[i];
-            var shortUid = entry.uid.length > 20 ? entry.uid.substring(0, 20) + "..." : entry.uid;
+            var uid = String(entry.uid || "");
+            var shortUid = uid.length > 20 ? uid.substring(0, 20) + "..." : uid;
             var row = $('<tr></tr>').css("border-bottom", "1px solid #eee");
-            row.append('<td style="padding:6px 8px;">' + (i + 1) + '</td>');
-            row.append('<td style="padding:6px 8px;font-family:monospace;font-size:12px;" title="' + entry.uid + '">' + shortUid + '</td>');
-            row.append('<td style="padding:6px 8px;font-size:12px;">' + (entry.created_at || "N/A") + '</td>');
-            row.append('<td style="padding:6px 8px;font-size:12px;">' + (entry.source || "—") + '</td>');
+            row.append($('<td style="padding:6px 8px;"></td>').text(i + 1));
+            row.append($('<td style="padding:6px 8px;font-family:monospace;font-size:12px;"></td>').attr("title", uid).text(shortUid));
+            row.append($('<td style="padding:6px 8px;font-size:12px;"></td>').text(String(entry.created_at || "N/A")));
+            row.append($('<td style="padding:6px 8px;font-size:12px;"></td>').text(String(entry.source || "—")));
             var useBtn = $('<button class="button button-primary" style="font-size:12px;padding:2px 10px;">Use</button>');
-            (function (uid) {
+            (function (uid, index) {
                 useBtn.on("click", function () {
-                    overlay.remove();
-                    payplusSendPruidRequest(uid, orderId);
+                    payplusUsePruid(uid, index, orderId, box);
                 });
-            })(entry.uid);
+            })(entry.uid, i);
             var td = $('<td style="padding:6px 8px;"></td>').append(useBtn);
             row.append(td);
             tbody.append(row);

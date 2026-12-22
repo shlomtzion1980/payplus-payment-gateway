@@ -471,7 +471,16 @@ class WC_PayPlus_Admin_Payments extends WC_PayPlus_Gateway
             $payment_request_uid = $payment_request_uid_override;
         } else {
             $payment_request_uid = $adminRequest && isset($_POST['payment_request_uid']) ? sanitize_text_field(wp_unslash($_POST['payment_request_uid'])) : WC_PayPlus_Meta_Data::get_meta($order_id, 'payplus_page_request_uid');
-            !empty(WC_PayPlus_Meta_Data::get_meta($order_id, 'payplus_callback_response')) && isset(json_decode(WC_PayPlus_Meta_Data::get_meta($order_id, 'payplus_callback_response'), true)['transaction']['payment_page_request_uid']) ? $payment_request_uid = json_decode(WC_PayPlus_Meta_Data::get_meta($order_id, 'payplus_callback_response'), true)['transaction']['payment_page_request_uid'] : null;
+            // An admin-chosen UID from this order's history must be checked as-is, not replaced by the callback's UID.
+            $adminChosenUid = $adminRequest
+                && isset($_POST['payment_request_uid'])
+                && WC_PayPlus_Meta_Data::is_valid_pruid($payment_request_uid)
+                && in_array($payment_request_uid, array_column(WC_PayPlus_Meta_Data::get_pruid_history($order_id), 'uid'), true);
+            if ($adminChosenUid) {
+                $this->payplus_add_log_all('payplus-ipn', 'Order #' . $order_id . ': checking the admin-selected page request UID ' . $payment_request_uid, 'default');
+            } else {
+                !empty(WC_PayPlus_Meta_Data::get_meta($order_id, 'payplus_callback_response')) && isset(json_decode(WC_PayPlus_Meta_Data::get_meta($order_id, 'payplus_callback_response'), true)['transaction']['payment_page_request_uid']) ? $payment_request_uid = json_decode(WC_PayPlus_Meta_Data::get_meta($order_id, 'payplus_callback_response'), true)['transaction']['payment_page_request_uid'] : null;
+            }
         }
 
         $url = !$getInvoice && !$moreInfo ? $this->ipn_url : $this->invoice_search . "?more_info=" . $moreInfo . "&transaction_uuid=$transactionUid&take=5";
@@ -2688,35 +2697,6 @@ class WC_PayPlus_Admin_Payments extends WC_PayPlus_Gateway
         wp_die();
     }
 
-    public function wc_payplus_show_updates_message()
-    {
-        ?>
-        <div id="wc-payplus-updates-message" class="notice notice-success is-dismissible">
-            <p> <?php
-                echo wp_kses_post(
-                    __(
-                        '<strong style="font-size: 1.2em;">Hello!</strong><br><br>
-
-        <span style="font-size: 1.2em;"><strong>We noticed you are not using our new PayPlus Embedded feature.</strong> It integrates seamlessly into the checkout page, just like a payment page!<br><br>
-        <strong>Why use or switch to PayPlus Embedded?</strong><br><br>
-        - It is a secured payment form that is embedded directly into the checkout page (no loading necessary).<br>
-        - It is faster!<br>
-        - It can operate with or without the standard payment page, handling credit card transactions.<br>
-        - It offers the same security as our payment page.<br>
-        - It can fully replace the traditional credit card payment page.<br>
-        - It is easily configured from the plugin settings with no additional activation or charges.<br><br>
-        
-        Thank you,<br><br>
-        <strong>The PayPlus Team</strong></span>',
-                        'payplus-payment-gateway'
-                    )
-                );
-                ?>
-            </p>
-        </div>
-<?php
-    }
-
     /**
      * @return void
      */
@@ -2731,13 +2711,6 @@ class WC_PayPlus_Admin_Payments extends WC_PayPlus_Gateway
             $enabled = (isset($currentPayment['enabled']) && $currentPayment['enabled'] === "yes") ? false : true;
             // phpcs:ignore WordPress.Security.NonceVerification.Recommended
             $isInvoice = (!empty($_GET['invoicepayplus']) && $_GET['invoicepayplus'] === "1") ? true : false;
-            if ($currentSection === "payplus-payment-gateway") {
-                $display_count = get_option('wc_payplus_display_embedded_count', 0);
-                if ($display_count < 10) {
-                    $this->hostedFieldsSettings['enabled'] !== "yes" ? add_action('admin_notices', [$this, 'wc_payplus_show_updates_message']) : null;
-                    $this->hostedFieldsSettings['enabled'] !== "yes" ? update_option('wc_payplus_display_embedded_count', $display_count + 1) : null;
-                }
-            }
         }
 
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended

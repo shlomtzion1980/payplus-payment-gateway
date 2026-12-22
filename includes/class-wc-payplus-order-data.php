@@ -192,7 +192,7 @@ class WC_PayPlus_Meta_Data
      */
     public static function append_pruid_history($order, $uid, $source = '')
     {
-        if (empty($uid)) {
+        if (!self::is_valid_pruid($uid)) {
             return;
         }
         $order = is_object($order) ? $order : wc_get_order($order);
@@ -233,9 +233,12 @@ class WC_PayPlus_Meta_Data
         if (!is_array($history)) {
             $history = [];
         }
+        $history = array_values(array_filter($history, function ($entry) {
+            return is_array($entry) && self::is_valid_pruid($entry['uid'] ?? '');
+        }));
         // Include current PRUID if not already in history (legacy orders)
         $current = self::get_meta($order_id, 'payplus_page_request_uid', true);
-        if ($current && !in_array($current, array_column($history, 'uid'), true)) {
+        if (self::is_valid_pruid($current) && !in_array($current, array_column($history, 'uid'), true)) {
             array_unshift($history, [
                 'uid'        => $current,
                 'created_at' => '',
@@ -243,6 +246,17 @@ class WC_PayPlus_Meta_Data
             ]);
         }
         return $history;
+    }
+
+    /**
+     * PayPlus page request UIDs are UUIDs; anything else never came from PayPlus.
+     *
+     * @param mixed $uid
+     * @return bool
+     */
+    public static function is_valid_pruid($uid)
+    {
+        return is_string($uid) && (bool) preg_match('/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i', $uid);
     }
 
     public static function sendMoreInfo($order, $newStatus, $transactionUid = null)

@@ -279,7 +279,16 @@ function payplus_check_set_payplus_options()
     }
 
     $newInvoicOptionsYes  = ['dedicated_invoice_metabox'];
-    $newInvoiceOptionsNo  = ['invoices_notes_no', 'payplus_invoice_enable', 'display_only_invoice_docs'];
+    $newInvoiceOptionsNo  = ['payplus_invoice_enable', 'display_only_invoice_docs'];
+
+    // New installs: Invoice+ document links stay in the metabox only. Existing stores keep links in order notes.
+    if (empty($invoiceOptions)) {
+        $newInvoicOptionsYes[] = 'invoices_notes_no';
+    } else {
+        $newInvoiceOptionsNo[] = 'invoices_notes_no';
+    }
+
+    delete_option('wc_payplus_display_embedded_count');
 
     $removeOptions = ['enable'];
 

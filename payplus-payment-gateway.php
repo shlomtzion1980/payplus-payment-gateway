@@ -852,6 +852,10 @@ class WC_PayPlus
         }
         $saveToken = isset($_POST['saveToken']) ? filter_var(wp_unslash($_POST['saveToken']), FILTER_VALIDATE_BOOLEAN) : false;
         $metaData['payplus_page_request_uid'] = isset($_POST['page_request_uid']) ? sanitize_text_field(wp_unslash($_POST['page_request_uid'])) : null;
+        if ($metaData['payplus_page_request_uid'] !== null && !WC_PayPlus_Meta_Data::is_valid_pruid($metaData['payplus_page_request_uid'])) {
+            $this->payplus_gateway->payplus_add_log_all('payplus_callback_secured', "$order_id: make-hosted-payment ignored a page_request_uid that is not a PayPlus UUID (" . substr($metaData['payplus_page_request_uid'], 0, 60) . ").\n");
+            unset($metaData['payplus_page_request_uid']);
+        }
         WC_PayPlus_Meta_Data::update_meta($order, $metaData);
         if (!empty($metaData['payplus_page_request_uid'])) {
             WC_PayPlus_Meta_Data::append_pruid_history($order, $metaData['payplus_page_request_uid'], 'hosted_callback');
