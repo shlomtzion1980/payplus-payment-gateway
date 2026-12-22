@@ -71,7 +71,7 @@ class WC_PayPlus_Security_Monitor
     {
         $settings = get_option('woocommerce_payplus-payment-gateway_settings', array());
         if (!is_array($settings) || !isset($settings[self::SETTING])) {
-            return true;
+            return false;
         }
         return $settings[self::SETTING] === 'yes';
     }

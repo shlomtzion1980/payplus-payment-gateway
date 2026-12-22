@@ -1232,7 +1232,7 @@ class WC_PayPlus_Form_Fields
                 'title' => __('Security monitor (hack detection)', 'payplus-payment-gateway'),
                 'label' => __('Warn me about signs that this site was hacked', 'payplus-payment-gateway'),
                 'type' => 'checkbox',
-                'default' => 'yes',
+                'default' => 'no',
                 'description' => __('Daily scan of the database and files for card skimmers, injected scripts and backdoors, plus a small checkout watchdog that reports fake card fields. Adds a "Scan now" page (WooCommerce > PayPlus Payment Gateway > PayPlus Security Scan) and an admin warning when something is found. Only reports; nothing is changed and no data is sent to PayPlus.', 'payplus-payment-gateway'),
                 'desc_tip' => true,
             ],

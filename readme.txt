@@ -91,7 +91,7 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 - Security  - Order page "Get PayPlus Data": only PayPlus page request UIDs are stored and shown, and the UID selection window shows values as plain text. (Reported by dohashelby via Wordfence, CVE-2026-158010)
 - Tweak     - "Get PayPlus Data": the UID selection window checks the UID you choose and shows a message instead of reloading when no payment is found.
 - Tweak     - Storefront performance: the Alertify script and stylesheet now load only on the checkout pages that use them instead of on every page of the store.
-- Feature   - Security monitor (hack detection, on by default): scans for card-skimming code, changed WordPress files, PHP files in uploads, backdoors and new admins, with a "Scan now" page, a daily scan, a checkout watchdog and a wp-admin warning. It only reports.
+- Feature   - Security monitor (hack detection, off by default - turn it on in the PayPlus settings): scans for card-skimming code, changed WordPress files, PHP files in uploads, backdoors and new admins, with a "Scan now" page, a daily scan, a checkout watchdog and a wp-admin warning. It only reports.
 - Tweak     - Product Syncer: updated the PayPlus App Integration test and live hosts.
 - Fix       - Order view: prevented a PHP warning when showing an Invoice+ error without an error message.
 
