@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 ## [8.4.0]  - 12-20-2026 - (Donald)
 
 - Tweak     - Storefront performance: the Alertify script and stylesheet now load only on the classic checkout and order-pay pages, where the popup iFrame uses them, instead of on every page of the store (home, shop, product, cart and the Blocks checkout).
+- Feature   - Security monitor (hack detection), on by default with a new "Security monitor (hack detection)" setting: a "PayPlus Security Scan" page with a "Scan now" button and a daily background scan look for card-skimming loaders (including blockchain "EtherHiding" loaders) in the database, WordPress core files that differ from the official checksums, PHP files in uploads, backdoor code in sensitive files (mu-plugins, wp-config.php, .htaccess, .user.ini, theme functions.php), new administrator accounts and, on manual scans, WordPress.org plugins whose files differ from the official release. A small watchdog on the checkout and order-pay pages reports card fields outside the payment iFrame and calls to blockchain nodes. Serious findings show a warning to store managers in wp-admin. It only reports: nothing is changed or deleted and nothing is sent to PayPlus.
+- Tweak     - Product Syncer: the PayPlus App Integration now uses `integration.payplus-dev.co` in test mode and `integration.payplus.co.il` in live mode.
+- Fix       - Order view: prevented an "Undefined array key" PHP warning when showing an Invoice+ error whose response has no `error` field.
 
 ## [8.3.9]  - 12-16-2026 - (Play)
 

@@ -776,6 +776,8 @@ function payplus_cron_deactivate()
         wp_unschedule_event($timestamp_twice_hourly, 'payplus_twice_hourly_cron_job');
     }
 
+    wp_clear_scheduled_hook('payplus_security_daily_scan');
+
     // Clean up the invoice runner cron job
     $timestamp_invoice_runner = wp_next_scheduled('payplus_invoice_runner_cron_job');
     if ($timestamp_invoice_runner) {

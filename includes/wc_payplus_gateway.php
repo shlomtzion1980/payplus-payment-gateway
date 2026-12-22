@@ -5,12 +5,12 @@ define('CLUB_CARD', array('multipass', 'valuecard', 'tav-zahav', 'finitione'));
 define('CREDIT_CARD', 'credit-card');
 define('PAYPLUS_PAYMENT_URL_PRODUCTION', 'https://restapi.payplus.co.il/api/v1.0/');
 define('PAYPLUS_PAYMENT_URL_DEV', 'https://restapidev.payplus.co.il/api/v1.0/');
-// Product Syncer (PayPlus App Integration) gateway: {url}/v1/payplus-api/... Production URL is issued by PayPlus.
-define('PAYPLUS_INTEGRATION_URL_PRODUCTION', '');
-define('PAYPLUS_INTEGRATION_URL_DEV', 'https://integration.pp-internal.co/app');
+// Product Syncer (PayPlus App Integration) gateway: {url}/v1/payplus-api/...
+define('PAYPLUS_INTEGRATION_URL_PRODUCTION', 'https://integration.payplus.co.il/app');
+define('PAYPLUS_INTEGRATION_URL_DEV', 'https://integration.payplus-dev.co/app');
 // Merchant login / token refresh ({url}/login, {url}/refresh).
-define('PAYPLUS_INTEGRATION_IDENTITY_URL_PRODUCTION', '');
-define('PAYPLUS_INTEGRATION_IDENTITY_URL_DEV', 'https://integration.pp-internal.co/auth');
+define('PAYPLUS_INTEGRATION_IDENTITY_URL_PRODUCTION', 'https://integration.payplus.co.il/auth');
+define('PAYPLUS_INTEGRATION_IDENTITY_URL_DEV', 'https://integration.payplus-dev.co/auth');
 define('PAYPLUS_GOOGLE_PAY_IFRAME_ONECLICK_PRODUCTION', 'https://payments.payplus.co.il/occ/google-pay');
 define('PAYPLUS_GOOGLE_PAY_IFRAME_ONECLICK_DEV', 'https://paymentsdev.payplus.co.il/occ/google-pay');
 define('ROUNDING_DECIMALS', 2);

@@ -141,6 +141,14 @@ class WC_PayPlus_Form_Fields
             ];
         }
 
+        if (class_exists('WC_PayPlus_Security_Monitor') && WC_PayPlus_Security_Monitor::is_enabled()) {
+            $children[] = [
+                'title' => __('PayPlus Security Scan', 'payplus-payment-gateway'),
+                'url' => WC_PayPlus_Security_Monitor::page_url(),
+                'page' => WC_PayPlus_Security_Monitor::PAGE_SLUG,
+            ];
+        }
+
         return $children;
     }
 
@@ -165,7 +173,7 @@ class WC_PayPlus_Form_Fields
     public static function filter_admin_parent_file($parent_file)
     {
         [$page, $section] = self::get_current_admin_query();
-        if (in_array($page, ['payplus-payment-gateway', 'payplus-product-syncer', 'payplus-invoice-runner-admin', 'runPayPlusOrdersChecker'], true)) {
+        if (in_array($page, ['payplus-payment-gateway', 'payplus-product-syncer', 'payplus-invoice-runner-admin', 'runPayPlusOrdersChecker', 'payplus-security-scan'], true)) {
             return 'woocommerce';
         }
         if ($page === 'wc-settings' && strpos($section, 'payplus') === 0) {
@@ -182,7 +190,7 @@ class WC_PayPlus_Form_Fields
     {
         [$page, $section] = self::get_current_admin_query();
         if (
-            in_array($page, ['payplus-payment-gateway', 'payplus-product-syncer', 'payplus-invoice-runner-admin', 'runPayPlusOrdersChecker'], true)
+            in_array($page, ['payplus-payment-gateway', 'payplus-product-syncer', 'payplus-invoice-runner-admin', 'runPayPlusOrdersChecker', 'payplus-security-scan'], true)
             || ($page === 'wc-settings' && strpos($section, 'payplus') === 0)
         ) {
             return 'payplus-payment-gateway';
@@ -1218,6 +1226,14 @@ class WC_PayPlus_Form_Fields
                 'type' => 'checkbox',
                 'default' => 'no',
                 'description' => __('Shows the PayPlus Hash check button.', 'payplus-payment-gateway'),
+                'desc_tip' => true,
+            ],
+            'payplus_security_monitor' => [
+                'title' => __('Security monitor (hack detection)', 'payplus-payment-gateway'),
+                'label' => __('Warn me about signs that this site was hacked', 'payplus-payment-gateway'),
+                'type' => 'checkbox',
+                'default' => 'yes',
+                'description' => __('Daily scan of the database and files for card skimmers, injected scripts and backdoors, plus a small checkout watchdog that reports fake card fields. Adds a "Scan now" page (WooCommerce > PayPlus Payment Gateway > PayPlus Security Scan) and an admin warning when something is found. Only reports; nothing is changed and no data is sent to PayPlus.', 'payplus-payment-gateway'),
                 'desc_tip' => true,
             ],
             'token_order_payment' => [

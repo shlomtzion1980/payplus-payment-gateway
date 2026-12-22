@@ -2122,8 +2122,10 @@ body{
                     require_once PAYPLUS_PLUGIN_DIR . '/includes/class-wc-payplus-payment-tokens.php';
                     require_once PAYPLUS_PLUGIN_DIR . '/includes/class-wc-payplus-hosted-fields.php';
                     require_once PAYPLUS_PLUGIN_DIR . '/includes/class-wc-payplus-product-syncer.php';
+                    require_once PAYPLUS_PLUGIN_DIR . '/includes/class-wc-payplus-security-monitor.php';
 
                     new WC_PayPlus_Product_Syncer();
+                    new WC_PayPlus_Security_Monitor();
 
                     if (is_array($this->hostedFieldsOptions) && boolval($this->hostedFieldsOptions['enabled'] === "yes")) {
                         // Register the plugin-init hooks that used to live on WC_PayPlus_Embedded

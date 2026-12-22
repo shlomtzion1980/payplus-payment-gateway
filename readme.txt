@@ -89,6 +89,9 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 == 8.4.0  - 20-12-2026 =
 
 - Tweak     - Storefront performance: the Alertify script and stylesheet now load only on the checkout pages that use them instead of on every page of the store.
+- Feature   - Security monitor (hack detection, on by default): scans for card-skimming code, changed WordPress files, PHP files in uploads, backdoors and new admins, with a "Scan now" page, a daily scan, a checkout watchdog and a wp-admin warning. It only reports.
+- Tweak     - Product Syncer: updated the PayPlus App Integration test and live hosts.
+- Fix       - Order view: prevented a PHP warning when showing an Invoice+ error without an error message.
 
 == 8.3.9  - 16-12-2026 =
 
