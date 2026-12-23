@@ -76,22 +76,36 @@ const hostedFieldsIsMain = payPlusGateWay.hostedFieldsIsMain;
             return (0, e.createElement)(
                 "div",
                 { className: "payplus-method", style: { width: "100%" } },
-                (0, e.createElement)(a, {
-                    text: t.text,
-                    icon:
-                        t.icon !== ""
-                            ? (0, e.createElement)("img", {
-                                  style: {
-                                      width: "64px",
-                                      height: "32px",
-                                      maxHeight: "100%",
-                                      margin: "0px 10px",
-                                      objectPosition: "center",
-                                  },
-                                  src: t.icon,
-                              })
-                            : null,
-                }),
+                // WooCommerce hides PaymentMethodLabel's `icon` below 520px, so the logo is rendered beside it instead.
+                (0, e.createElement)(
+                    "span",
+                    {
+                        className: "payplus-method-label",
+                        style: {
+                            display: "inline-flex",
+                            alignItems: "center",
+                            maxWidth: "100%",
+                            verticalAlign: "middle",
+                        },
+                    },
+                    t.icon
+                        ? (0, e.createElement)("img", {
+                              className: "payplus-method-icon",
+                              alt: "",
+                              style: {
+                                  width: "64px",
+                                  height: "32px",
+                                  maxHeight: "100%",
+                                  margin: "0px 10px",
+                                  objectFit: "contain",
+                                  objectPosition: "center",
+                                  flexShrink: 0,
+                              },
+                              src: t.icon,
+                          })
+                        : null,
+                    (0, e.createElement)(a, { text: t.text })
+                ),
                 (0, e.createElement)(
                     "div",
                     { className: "pp_iframe" },

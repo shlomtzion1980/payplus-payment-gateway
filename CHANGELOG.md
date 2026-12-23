@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.4.1]  - 12-23-2026 - (Eastwood)
+
+- Fix       - Blocks checkout: the PayPlus payment method logos (credit card, bit, Google Pay, MULTIPASS, Embedded) now show on mobile. WooCommerce hides the payment method label icon on narrow checkouts, so the logo is now shown next to the label instead.
+
 ## [8.4.0]  - 12-20-2026 - (Donald)
 
 - Security  - Order page "Get PayPlus Data": the page request UID history only accepts and shows PayPlus UIDs (UUID format). A value sent from the browser to the Hosted Fields payment handler that is not a PayPlus UID is ignored and logged, existing non-UID entries are no longer listed, and the UID selection window shows every value as plain text. Payment handling, statuses, hooks and emails are unchanged. (Reported by dohashelby - Sejong Univ. via Wordfence, CVE-2026-158010)
