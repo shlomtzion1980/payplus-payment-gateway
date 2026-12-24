@@ -11,6 +11,7 @@ return array (
   'x-generator' => 'Poedit 3.9',
   'messages' => 
   array (
+    'The ID / company number for the invoice is not valid.' => 'מספר הזהות / ח.פ לחשבונית אינו תקין.',
     'Settings' => 'הגדרות',
     'Express Checkout' => 'קופה מהירה',
     'Select your cards (optional):' => 'כרטיסי אשראי לתצוגה:',

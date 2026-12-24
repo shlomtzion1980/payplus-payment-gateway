@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [8.4.2]  - 12-24-2026 - (Clint)
+
+- Fix       - Checkout "Other ID for invoice" (classic and Blocks): only a valid Israeli ID / company number is accepted. Spaces, dashes and dots are allowed and the number is saved as 9 digits (e.g. `0465443356` → `465443356`). An invalid number stops the checkout with a message on the field instead of failing at PayPlus with `vat-id-not-valid`. An empty field still falls back to the regular ID.
+- Fix       - Payment page reuse: changing the "Other ID for invoice" or "Name on invoice" now creates a new payment page with the new details, instead of reusing the previous page for up to 30 minutes.
+
 ## [8.4.1]  - 12-24-2026 - (Eastwood)
 
 - Fix       - Blocks checkout: the PayPlus payment method logos (credit card, bit, Google Pay, MULTIPASS, Embedded) now show on mobile. WooCommerce hides the payment method label icon on narrow checkouts, so the logo is now shown next to the label instead.

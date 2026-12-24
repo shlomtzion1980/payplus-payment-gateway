@@ -3026,6 +3026,10 @@ msgstr "חשבונית זיכוי"
 msgid "מספר זהות/ח.פ אחר (אופציונלי)"
 msgstr ""
 
+#: includes/wc-payplus-activation-functions.php
+msgid "The ID / company number for the invoice is not valid."
+msgstr "מספר הזהות / ח.פ לחשבונית אינו תקין."
+
 #: includes/wc-payplus-activation-functions.php:572
 msgid "Alternative ID/VAT (optional)"
 msgstr ""

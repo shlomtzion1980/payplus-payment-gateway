@@ -546,6 +546,51 @@ if (!payplus_is_pos_only_mode()) {
     add_filter('woocommerce_price_trim_zeros', '__return_true');
     add_filter('woocommerce_admin_billing_fields', 'payplus_order_admin_custom_fields');
     add_filter('woocommerce_billing_fields', 'payplus_add_custom_checkout_fields', 10, 1);
+    add_action('woocommerce_after_checkout_validation', 'payplus_validate_customer_other_id', 10, 2);
+}
+
+/**
+ * Israeli ID / company number (ח.פ.) as PayPlus accepts it for vat_number: 9 digits with a valid check digit.
+ *
+ * @param string $value Customer input.
+ * @return string|false The 9-digit number, or false when it is not a valid ID.
+ */
+function payplus_normalize_israeli_id($value)
+{
+    $digits = preg_replace('/[\s\-.\/]/', '', (string) $value);
+    if ($digits === '' || !ctype_digit($digits)) {
+        return false;
+    }
+    if (strlen($digits) > 9) {
+        $digits = ltrim($digits, '0');
+        if (strlen($digits) > 9) {
+            return false;
+        }
+    }
+    $digits = str_pad($digits, 9, '0', STR_PAD_LEFT);
+    if ($digits === '000000000') {
+        return false;
+    }
+    $sum = 0;
+    for ($i = 0; $i < 9; $i++) {
+        $n = (int) $digits[$i] * (($i % 2) + 1);
+        $sum += $n > 9 ? $n - 9 : $n;
+    }
+    return $sum % 10 === 0 ? $digits : false;
+}
+
+function payplus_customer_other_id_error_message()
+{
+    return __('The ID / company number for the invoice is not valid.', 'payplus-payment-gateway');
+}
+
+function payplus_validate_customer_other_id($data, $errors)
+{
+    // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce before this hook
+    $value = isset($_POST['billing_customer_other_id']) ? trim(sanitize_text_field(wp_unslash($_POST['billing_customer_other_id']))) : '';
+    if ($value !== '' && payplus_normalize_israeli_id($value) === false) {
+        $errors->add('billing_customer_other_id_invalid', payplus_customer_other_id_error_message(), array('id' => 'billing_customer_other_id'));
+    }
 }
 
 function payplus_add_custom_checkout_fields($fields)
@@ -591,6 +636,7 @@ function payplus_add_custom_checkout_fields($fields)
             'class' => array('form-row-wide'),
             'clear' => true,
             'priority' => 36,
+            'custom_attributes' => array('inputmode' => 'numeric', 'maxlength' => '12'),
         );
     }
     
@@ -689,9 +735,9 @@ function payplus_save_customer_invoice_name($order_id)
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies nonce before this hook
         if (isset($_POST['billing_customer_other_id'])) {
             // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies nonce before this hook
-            $customer_other_id = sanitize_text_field(wp_unslash($_POST['billing_customer_other_id']));
+            $customer_other_id = trim(sanitize_text_field(wp_unslash($_POST['billing_customer_other_id'])));
             if (!empty($customer_other_id)) {
-                WC_PayPlus_Meta_Data::update_meta($order, ['_billing_customer_other_id' => $customer_other_id]);
+                WC_PayPlus_Meta_Data::update_meta($order, ['_billing_customer_other_id' => payplus_normalize_israeli_id($customer_other_id) ?: $customer_other_id]);
             } else {
                 // If field is empty, delete the meta to ensure fallback to regular ID
                 WC_PayPlus_Meta_Data::delete_meta($order, '_billing_customer_other_id');
@@ -712,7 +758,8 @@ function payplus_save_customer_invoice_name($order_id)
         // Save other ID from blocks checkout field
         $blocks_other_id_value = $order->get_meta('_wc_other/payplus/customer-other-id', true);
         if (!empty($blocks_other_id_value)) {
-            WC_PayPlus_Meta_Data::update_meta($order, ['_billing_customer_other_id' => sanitize_text_field($blocks_other_id_value)]);
+            $blocks_other_id_value = sanitize_text_field($blocks_other_id_value);
+            WC_PayPlus_Meta_Data::update_meta($order, ['_billing_customer_other_id' => payplus_normalize_israeli_id($blocks_other_id_value) ?: $blocks_other_id_value]);
         } else {
             // If field is empty, delete the meta to ensure fallback to regular ID
             WC_PayPlus_Meta_Data::delete_meta($order, '_billing_customer_other_id');
@@ -745,8 +792,9 @@ function payplus_sync_blocks_checkout_fields($key, $value, $group, $wc_object)
         // If it's an order object, save to our unified meta key
         if (is_a($wc_object, 'WC_Order')) {
             if (!empty($value)) {
+                $value = sanitize_text_field($value);
                 // Use the PayPlus meta data handler to ensure compatibility with both HPOS and classic
-                WC_PayPlus_Meta_Data::update_meta($wc_object, ['_billing_customer_other_id' => sanitize_text_field($value)]);
+                WC_PayPlus_Meta_Data::update_meta($wc_object, ['_billing_customer_other_id' => payplus_normalize_israeli_id($value) ?: $value]);
             } else {
                 // If field is empty, delete the meta to ensure fallback to regular ID
                 WC_PayPlus_Meta_Data::delete_meta($wc_object, '_billing_customer_other_id');

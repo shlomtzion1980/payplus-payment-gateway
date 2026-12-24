@@ -4,7 +4,7 @@ Tags: Woocommerce Payment Gateway, Credit Cards, Charges and Refunds, Subscripti
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 8.4.1
+Stable tag: 8.4.2
 PlugIn URL: https://www.payplus.co.il/wordpress
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -85,6 +85,11 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 8. Save your settings, now you have an active payment page!
 
 == Changelog ==
+
+== 8.4.2  - 24-12-2026 =
+
+- Fix       - Checkout "Other ID for invoice": only a valid Israeli ID / company number is accepted, so the payment page no longer fails with "vat-id-not-valid".
+- Fix       - Changing the "Other ID for invoice" or "Name on invoice" now creates a new payment page with the new details.
 
 == 8.4.1  - 24-12-2026 =
 

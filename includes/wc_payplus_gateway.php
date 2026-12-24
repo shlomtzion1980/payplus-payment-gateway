@@ -2629,6 +2629,11 @@ class WC_PayPlus_Gateway extends WC_Payment_Gateway_CC
                 $generate_products_link .= $barcode . "-" . $product->quantity . "-" . $product->price . "|";
             }
             $generate_products_link .= "-" . $this->default_charge_method . "-" . $displayNode;
+            // Invoice details the customer can change between attempts; a change needs a new payment page.
+            $invoiceDetails = WC_PayPlus_Meta_Data::get_meta($order_id, '_billing_customer_other_id') . '|' . WC_PayPlus_Meta_Data::get_meta($order_id, '_billing_customer_invoice_name');
+            if ($invoiceDetails !== '|') {
+                $generate_products_link .= "|" . substr(md5($invoiceDetails), 0, 12);
+            }
             return $generate_products_link;
         }
     }
