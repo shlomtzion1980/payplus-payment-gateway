@@ -25,6 +25,9 @@ class WC_PayPlus_Product_Syncer
     const EXPORT_STALL     = 900;
     const STATUS_POLL      = 120;
     const STATUS_MAX_POLLS = 60;
+    const CATEGORIES_GATE  = 'payplus_syncer_categories_export';
+    const CATEGORIES_GRACE = 30;
+    const CATEGORIES_WAIT  = 20;
 
     /** @var bool Set while applying a stock change that came from PayPlus, so it is not echoed back. */
     private static $skip_stock_sync = false;
@@ -49,6 +52,7 @@ class WC_PayPlus_Product_Syncer
         add_action('wp_ajax_payplus_syncer_force_disconnect', [__CLASS__, 'ajax_force_disconnect']);
         add_action('wp_ajax_payplus_syncer_toggle_auto_sync', [__CLASS__, 'ajax_toggle_auto_sync']);
         add_action('wp_ajax_payplus_syncer_sync_all', [__CLASS__, 'ajax_sync_all']);
+        add_action('admin_post_payplus_syncer_download_export', [__CLASS__, 'download_export_file']);
 
         // Background jobs (Action Scheduler when available, WP-Cron otherwise).
         add_action('payplus_syncer_run_export', [__CLASS__, 'run_export_job'], 10, 3);
@@ -1041,6 +1045,9 @@ class WC_PayPlus_Product_Syncer
             'polls'        => 0,
             'started'      => time(),
         ));
+        if ($type === 'categories') {
+            self::update_secret_option(self::CATEGORIES_GATE, $key);
+        }
         self::enqueue('payplus_syncer_export_batch', array($key));
         self::enqueue('payplus_syncer_export_watchdog', array($key), self::EXPORT_STALL);
     }
@@ -1058,55 +1065,16 @@ class WC_PayPlus_Product_Syncer
             return;
         }
 
-        $batch   = max(10, (int) apply_filters('payplus_syncer_export_batch_size', self::EXPORT_BATCH));
-        $page    = (int) $state['page'];
-        $lines   = array();
-        $fetched = 0;
-
-        if ($state['type'] === 'categories') {
-            $terms = get_terms(array(
-                'taxonomy'   => 'product_cat',
-                'hide_empty' => false,
-                'orderby'    => 'term_id',
-                'order'      => 'ASC',
-                'number'     => $batch,
-                'offset'     => ($page - 1) * $batch,
-            ));
-            if (is_wp_error($terms)) {
-                self::fail_export($key, $state, $terms->get_error_message());
-                return;
-            }
-            $fetched = count($terms);
-            foreach ($terms as $term) {
-                $cat  = self::build_category($term);
-                $line = $cat ? self::encode_line($cat) : '';
-                if ($line === '') {
-                    $state['skipped']++;
-                    continue;
-                }
-                $lines[] = $line;
-            }
-        } else {
-            $ids = wc_get_products(array(
-                'status'  => array('publish', 'draft', 'pending', 'private'),
-                'limit'   => $batch,
-                'page'    => $page,
-                'orderby' => 'ID',
-                'order'   => 'ASC',
-                'return'  => 'ids',
-            ));
-            $fetched = count($ids);
-            foreach ($ids as $id) {
-                $product = wc_get_product($id);
-                $data    = $product ? self::build_product($product) : null;
-                $line    = $data ? self::encode_line($data) : '';
-                if ($line === '') {
-                    $state['skipped']++;
-                    continue;
-                }
-                $lines[] = $line;
-            }
+        $batch = self::export_batch_size();
+        $page  = (int) $state['page'];
+        $built = self::build_export_lines($state['type'], $page, $batch);
+        if (is_wp_error($built)) {
+            self::fail_export($key, $state, $built->get_error_message());
+            return;
         }
+        $lines   = $built['lines'];
+        $fetched = $built['fetched'];
+        $state['skipped'] += $built['skipped'];
 
         if ($lines) {
             $part = sprintf('part-%05d.jsonl', $page);
@@ -1192,6 +1160,23 @@ class WC_PayPlus_Product_Syncer
         }
         $url = $dir['url'] . '/' . $state['file'];
 
+        // PayPlus imports both files in parallel: products must only arrive once their categories exist there.
+        if ($state['type'] === 'products' && $state['send_tries'] === 0) {
+            $waiting = self::categories_import_pending($state);
+            if ($waiting !== '') {
+                if (empty($state['waiting_since'])) {
+                    $state['waiting_since'] = time();
+                    self::log('info', 'Export products ' . $state['operation_id'] . ': waiting before sending the link (' . $waiting . ').');
+                }
+                self::save_export_state($key, $state);
+                self::enqueue('payplus_syncer_export_send', array($key), self::CATEGORIES_WAIT);
+                return;
+            }
+            if (!empty($state['waiting_since'])) {
+                self::log('info', sprintf('Export products %s: categories ready after %ds, sending the link.', $state['operation_id'], time() - (int) $state['waiting_since']));
+            }
+        }
+
         $state['send_tries']++;
         $res = self::api_call('POST', $state['callback'], array('operation_id' => $state['operation_id'], 'url' => $url), true);
         if (self::is_ok($res)) {
@@ -1211,6 +1196,29 @@ class WC_PayPlus_Product_Syncer
         }
         // PayPlus refused the link (expired / closed operation) or kept failing: nothing more to do.
         self::finish_export($key, $state, 'link not accepted');
+    }
+
+    /**
+     * Why the products link should still wait for a categories import, or '' when it can be sent.
+     */
+    private static function categories_import_pending($state)
+    {
+        $waited = empty($state['waiting_since']) ? 0 : time() - (int) $state['waiting_since'];
+        if ($waited >= self::EXPORT_STALL) {
+            self::log('info', 'Export products ' . $state['operation_id'] . ': categories import still not finished after ' . $waited . 's, sending the link anyway.');
+            return '';
+        }
+        $gate = (string) get_option(self::CATEGORIES_GATE, '');
+        if ($gate !== '') {
+            if (self::get_export_state($gate)) {
+                return 'categories import in progress';
+            }
+            delete_option(self::CATEGORIES_GATE);
+        }
+        if (time() - (int) $state['started'] < self::CATEGORIES_GRACE) {
+            return 'a categories request may still arrive';
+        }
+        return '';
     }
 
     /**
@@ -1296,6 +1304,9 @@ class WC_PayPlus_Product_Syncer
             }
         }
         delete_option($key);
+        if (get_option(self::CATEGORIES_GATE, '') === $key) {
+            delete_option(self::CATEGORIES_GATE);
+        }
         self::log('info', 'Export ' . ($state['type'] ?? '') . ' ' . ($state['operation_id'] ?? '') . ' finished (' . $reason . '), local files deleted.');
     }
 
@@ -1307,6 +1318,103 @@ class WC_PayPlus_Product_Syncer
             'status'       => 'FAILED',
             'error'        => self::trunc($reason, 250),
         ), true);
+    }
+
+    private static function export_batch_size()
+    {
+        return max(10, (int) apply_filters('payplus_syncer_export_batch_size', self::EXPORT_BATCH));
+    }
+
+    /**
+     * Lines of one export page, shared by the PayPlus export and the admin download.
+     *
+     * @return array|WP_Error { lines: string[], fetched: int, skipped: int }
+     */
+    private static function build_export_lines($type, $page, $batch)
+    {
+        $lines   = array();
+        $skipped = 0;
+
+        if ($type === 'categories') {
+            $terms = get_terms(array(
+                'taxonomy'   => 'product_cat',
+                'hide_empty' => false,
+                'orderby'    => 'term_id',
+                'order'      => 'ASC',
+                'number'     => $batch,
+                'offset'     => ($page - 1) * $batch,
+            ));
+            if (is_wp_error($terms)) {
+                return $terms;
+            }
+            $fetched = count($terms);
+            foreach ($terms as $term) {
+                $cat  = self::build_category($term);
+                $line = $cat ? self::encode_line($cat) : '';
+                if ($line === '') {
+                    $skipped++;
+                    continue;
+                }
+                $lines[] = $line;
+            }
+        } else {
+            $ids = wc_get_products(array(
+                'status'  => array('publish', 'draft', 'pending', 'private'),
+                'limit'   => $batch,
+                'page'    => $page,
+                'orderby' => 'ID',
+                'order'   => 'ASC',
+                'return'  => 'ids',
+            ));
+            $fetched = count($ids);
+            foreach ($ids as $id) {
+                $product = wc_get_product($id);
+                $data    = $product ? self::build_product($product) : null;
+                $line    = $data ? self::encode_line($data) : '';
+                if ($line === '') {
+                    $skipped++;
+                    continue;
+                }
+                $lines[] = $line;
+            }
+        }
+
+        return array('lines' => $lines, 'fetched' => $fetched, 'skipped' => $skipped);
+    }
+
+    /**
+     * Admin download of the export file PayPlus would receive (plain JSONL). Nothing is sent to PayPlus.
+     */
+    public static function download_export_file()
+    {
+        if (!current_user_can('manage_woocommerce')) {
+            wp_die(esc_html__('You do not have permission to access this page.', 'payplus-payment-gateway'), '', array('response' => 403));
+        }
+        check_admin_referer('payplus_syncer_download_export');
+
+        $type  = isset($_GET['type']) && sanitize_key(wp_unslash($_GET['type'])) === 'categories' ? 'categories' : 'products';
+        $batch = self::export_batch_size();
+        $lines = array();
+        $skipped = 0;
+        for ($page = 1; ; $page++) {
+            $built = self::build_export_lines($type, $page, $batch);
+            if (is_wp_error($built)) {
+                wp_die(esc_html($built->get_error_message()));
+            }
+            $lines    = array_merge($lines, $built['lines']);
+            $skipped += $built['skipped'];
+            if ($built['fetched'] < $batch) {
+                break;
+            }
+        }
+
+        self::log('info', sprintf('Export file downloaded by user #%d: %s, %d lines, %d skipped (not sent to PayPlus).', get_current_user_id(), $type, count($lines), $skipped));
+
+        nocache_headers();
+        header('Content-Type: application/x-ndjson; charset=utf-8');
+        header('Content-Disposition: attachment; filename="catalog-' . $type . '-' . gmdate('Ymd-His') . '.jsonl"');
+        echo $lines ? implode("\n", $lines) . "\n" : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- JSON file download, not HTML.
+        exit;
     }
 
     /**
@@ -1631,7 +1739,8 @@ class WC_PayPlus_Product_Syncer
     {
         if (!self::$shutdown_registered) {
             self::$shutdown_registered = true;
-            add_action('shutdown', [__CLASS__, 'flush_pending'], 20);
+            // Before Action Scheduler's shutdown check (priority 10), so the queued job starts in this request.
+            add_action('shutdown', [__CLASS__, 'flush_pending'], 5);
         }
     }
 
@@ -1755,9 +1864,10 @@ class WC_PayPlus_Product_Syncer
     {
         $page = max(1, (int) $page);
         if ($page === 1) {
+            // Categories first, one by one, so every product finds its categories in PayPlus.
             $terms = get_terms(array('taxonomy' => 'product_cat', 'hide_empty' => false, 'fields' => 'ids'));
             foreach ((array) $terms as $term_id) {
-                self::enqueue('payplus_syncer_send_category', array((int) $term_id, self::iso_now()));
+                self::job_send_category((int) $term_id, self::iso_now());
             }
         }
         $ids = wc_get_products(array(
@@ -2261,6 +2371,16 @@ class WC_PayPlus_Product_Syncer
                     <button type="button" id="payplus-syncer-connect" class="button button-primary"><?php echo esc_html__('Connect to PayPlus', 'payplus-payment-gateway'); ?></button>
                 <?php endif; ?>
                 <span id="payplus-syncer-status"></span>
+            </div>
+
+            <div class="payplus-syncer-box">
+                <h2><?php echo esc_html__('Export file', 'payplus-payment-gateway'); ?></h2>
+                <p><?php echo esc_html__('Download the same file PayPlus receives on "Sync now", one JSON line per item. Nothing is sent to PayPlus.', 'payplus-payment-gateway'); ?></p>
+                <p>
+                    <?php foreach (array('products' => __('Download products file', 'payplus-payment-gateway'), 'categories' => __('Download categories file', 'payplus-payment-gateway')) as $export_type => $export_label) : ?>
+                        <a class="button" href="<?php echo esc_url(wp_nonce_url(admin_url('admin-post.php?action=payplus_syncer_download_export&type=' . $export_type), 'payplus_syncer_download_export')); ?>"><?php echo esc_html($export_label); ?></a>
+                    <?php endforeach; ?>
+                </p>
             </div>
         </div>
         <?php
