@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 - Fix       - Blocks checkout: the PayPlus payment method logos (credit card, bit, Google Pay, MULTIPASS, Embedded) now show on mobile. WooCommerce hides the payment method label icon on narrow checkouts, so the logo is now shown next to the label instead.
 - Fix       - Product Syncer: on "Sync now" from PayPlus, the products file is sent only after PayPlus finishes importing the categories (up to 15 minutes, then it is sent anyway), so products are linked to their categories. "Send all products now" sends the categories first as well.
 - Fix       - Product Syncer: a product change saved in wp-admin is now sent to PayPlus right away, instead of waiting for the next admin page load or save.
-- Feature   - Product Syncer: new "Export file" section with "Download products file" and "Download categories file" buttons. They download the same file PayPlus receives on "Sync now" (one JSON line per item) without sending anything to PayPlus. Store managers only; each download is logged.
+- Tweak     - Product Syncer defaults: all "Events from PayPlus" (stock, orders, transactions) are on and "Update stock from" is Transactions until the settings are saved, and "Automatically send product and category changes" is turned on after a successful connect. Saved settings are kept.
 
 ## [8.4.0]  - 12-20-2026 - (Donald)
 

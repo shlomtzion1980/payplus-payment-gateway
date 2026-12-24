@@ -91,7 +91,7 @@ If you get stuck, you can ask for help in the Plugin Forum. or contact us direct
 - Fix       - Blocks checkout: the PayPlus payment method logos now show on mobile.
 - Fix       - Product Syncer: on "Sync now", products are sent only after PayPlus finishes importing the categories, so products are linked to their categories.
 - Fix       - Product Syncer: product changes saved in wp-admin are sent to PayPlus right away.
-- Feature   - Product Syncer: "Download products file" and "Download categories file" buttons to see the exact file PayPlus receives, without sending anything.
+- Tweak     - Product Syncer: all PayPlus events and stock updates from Transactions are on by default, and automatic sending of product changes is on after connecting.
 
 == 8.4.0  - 20-12-2026 =
 

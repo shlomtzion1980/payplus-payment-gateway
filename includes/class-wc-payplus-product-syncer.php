@@ -52,7 +52,6 @@ class WC_PayPlus_Product_Syncer
         add_action('wp_ajax_payplus_syncer_force_disconnect', [__CLASS__, 'ajax_force_disconnect']);
         add_action('wp_ajax_payplus_syncer_toggle_auto_sync', [__CLASS__, 'ajax_toggle_auto_sync']);
         add_action('wp_ajax_payplus_syncer_sync_all', [__CLASS__, 'ajax_sync_all']);
-        add_action('admin_post_payplus_syncer_download_export', [__CLASS__, 'download_export_file']);
 
         // Background jobs (Action Scheduler when available, WP-Cron otherwise).
         add_action('payplus_syncer_run_export', [__CLASS__, 'run_export_job'], 10, 3);
@@ -695,7 +694,7 @@ class WC_PayPlus_Product_Syncer
      */
     private static function get_stock_source()
     {
-        return get_option('payplus_syncer_stock_source', 'inventory') === 'transactions' ? 'transactions' : 'inventory';
+        return get_option('payplus_syncer_stock_source', 'transactions') === 'inventory' ? 'inventory' : 'transactions';
     }
 
     /**
@@ -1326,7 +1325,7 @@ class WC_PayPlus_Product_Syncer
     }
 
     /**
-     * Lines of one export page, shared by the PayPlus export and the admin download.
+     * Lines of one export page.
      *
      * @return array|WP_Error { lines: string[], fetched: int, skipped: int }
      */
@@ -1380,41 +1379,6 @@ class WC_PayPlus_Product_Syncer
         }
 
         return array('lines' => $lines, 'fetched' => $fetched, 'skipped' => $skipped);
-    }
-
-    /**
-     * Admin download of the export file PayPlus would receive (plain JSONL). Nothing is sent to PayPlus.
-     */
-    public static function download_export_file()
-    {
-        if (!current_user_can('manage_woocommerce')) {
-            wp_die(esc_html__('You do not have permission to access this page.', 'payplus-payment-gateway'), '', array('response' => 403));
-        }
-        check_admin_referer('payplus_syncer_download_export');
-
-        $type  = isset($_GET['type']) && sanitize_key(wp_unslash($_GET['type'])) === 'categories' ? 'categories' : 'products';
-        $batch = self::export_batch_size();
-        $lines = array();
-        $skipped = 0;
-        for ($page = 1; ; $page++) {
-            $built = self::build_export_lines($type, $page, $batch);
-            if (is_wp_error($built)) {
-                wp_die(esc_html($built->get_error_message()));
-            }
-            $lines    = array_merge($lines, $built['lines']);
-            $skipped += $built['skipped'];
-            if ($built['fetched'] < $batch) {
-                break;
-            }
-        }
-
-        self::log('info', sprintf('Export file downloaded by user #%d: %s, %d lines, %d skipped (not sent to PayPlus).', get_current_user_id(), $type, count($lines), $skipped));
-
-        nocache_headers();
-        header('Content-Type: application/x-ndjson; charset=utf-8');
-        header('Content-Disposition: attachment; filename="catalog-' . $type . '-' . gmdate('Ymd-His') . '.jsonl"');
-        echo $lines ? implode("\n", $lines) . "\n" : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- JSON file download, not HTML.
-        exit;
     }
 
     /**
@@ -1910,8 +1874,8 @@ class WC_PayPlus_Product_Syncer
 
         $webhooks = isset($_POST['app_webhooks']) ? array_map('sanitize_text_field', (array) wp_unslash($_POST['app_webhooks'])) : array();
         $webhooks = array_values(array_intersect(array_keys(self::app_webhook_actions()), $webhooks));
-        $stock_source = isset($_POST['stock_source']) && sanitize_text_field(wp_unslash($_POST['stock_source'])) === 'transactions' ? 'transactions' : 'inventory';
-        if (get_option('payplus_syncer_stock_source', 'inventory') !== $stock_source) {
+        $stock_source = isset($_POST['stock_source']) && sanitize_text_field(wp_unslash($_POST['stock_source'])) === 'inventory' ? 'inventory' : 'transactions';
+        if (self::get_stock_source() !== $stock_source) {
             self::log('info', 'Stock source changed to: ' . $stock_source);
         }
         self::update_secret_option('payplus_syncer_stock_source', $stock_source);
@@ -1993,8 +1957,11 @@ class WC_PayPlus_Product_Syncer
      */
     private static function get_selected_app_webhooks()
     {
-        $selected = (array) get_option('payplus_syncer_app_webhooks', array());
-        return array_values(array_intersect(array_keys(self::app_webhook_actions()), $selected));
+        $saved = get_option('payplus_syncer_app_webhooks', false);
+        if ($saved === false) { // never saved: all events on
+            return array_keys(self::app_webhook_actions());
+        }
+        return array_values(array_intersect(array_keys(self::app_webhook_actions()), (array) $saved));
     }
 
     private static function events_url()
@@ -2145,6 +2112,7 @@ class WC_PayPlus_Product_Syncer
             self::update_secret_option('payplus_syncer_installation_uuid', sanitize_text_field($data['installation_uuid']));
         }
         self::update_secret_option('payplus_syncer_installed', 'yes');
+        self::update_secret_option('payplus_syncer_auto_sync', 'yes');
         $steps[] = sprintf(
             /* translators: 1: URL, 2: company uuid */
             __('Install: OK (%1$s) company %2$s', 'payplus-payment-gateway'),
@@ -2371,16 +2339,6 @@ class WC_PayPlus_Product_Syncer
                     <button type="button" id="payplus-syncer-connect" class="button button-primary"><?php echo esc_html__('Connect to PayPlus', 'payplus-payment-gateway'); ?></button>
                 <?php endif; ?>
                 <span id="payplus-syncer-status"></span>
-            </div>
-
-            <div class="payplus-syncer-box">
-                <h2><?php echo esc_html__('Export file', 'payplus-payment-gateway'); ?></h2>
-                <p><?php echo esc_html__('Download the same file PayPlus receives on "Sync now", one JSON line per item. Nothing is sent to PayPlus.', 'payplus-payment-gateway'); ?></p>
-                <p>
-                    <?php foreach (array('products' => __('Download products file', 'payplus-payment-gateway'), 'categories' => __('Download categories file', 'payplus-payment-gateway')) as $export_type => $export_label) : ?>
-                        <a class="button" href="<?php echo esc_url(wp_nonce_url(admin_url('admin-post.php?action=payplus_syncer_download_export&type=' . $export_type), 'payplus_syncer_download_export')); ?>"><?php echo esc_html($export_label); ?></a>
-                    <?php endforeach; ?>
-                </p>
             </div>
         </div>
         <?php
