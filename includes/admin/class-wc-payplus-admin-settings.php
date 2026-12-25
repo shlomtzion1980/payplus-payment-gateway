@@ -675,7 +675,7 @@ class WC_PayPlus_Admin_Settings
                 $settings[$section][] = array(
                     'name' => __('Express Checkout', 'payplus-payment-gateway'),
                     'type' => 'title',
-                    'desc' => '',
+                    'desc' => '<strong>' . esc_html__('Supported on the classic checkout only.', 'payplus-payment-gateway') . '</strong> ' . esc_html__('The Express Checkout buttons are shown on the classic (shortcode) cart, checkout and product pages, and not on the Blocks cart or checkout.', 'payplus-payment-gateway'),
                     'id' => 'payplus-express-checkout'
                 );
                 $settings[$section][] = [

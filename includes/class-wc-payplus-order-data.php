@@ -38,11 +38,25 @@ class WC_PayPlus_Meta_Data
         // WooCommerce HPOS recipe: CRUD on the order, then one save.
         // delete_meta_data removes every copy of the key before we write one value.
         $order->read_meta_data(true);
+
+        $versionForUid = '';
+        if (!empty($values['payplus_transaction_uid'])) {
+            $uid = (string) $values['payplus_transaction_uid'];
+            if (self::is_valid_pruid($uid) && (string) $order->get_meta('_payplus_version_sent', true) !== $uid) {
+                $values['_payplus_version_sent'] = $uid;
+                $versionForUid = $uid;
+            }
+        }
+
         foreach ($values as $key => $value) {
             $order->delete_meta_data($key);
             $order->update_meta_data($key, $value);
         }
         $order->save();
+
+        if ($versionForUid !== '') {
+            WC_PayPlus_Statics::sendPluginVersion($order->get_id(), $versionForUid);
+        }
     }
 
     /**

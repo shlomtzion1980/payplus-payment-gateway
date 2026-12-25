@@ -11,6 +11,8 @@ return array (
   'x-generator' => 'Poedit 3.9',
   'messages' => 
   array (
+    'Supported on the classic checkout only.' => 'נתמך בצ׳קאאוט הקלאסי בלבד.',
+    'The Express Checkout buttons are shown on the classic (shortcode) cart, checkout and product pages, and not on the Blocks cart or checkout.' => 'כפתורי ה-Express Checkout מוצגים בעגלה, בצ׳קאאוט ובעמוד המוצר הקלאסיים (shortcode), ולא בעגלה ובצ׳קאאוט של Blocks.',
     'The ID / company number for the invoice is not valid.' => 'מספר הזהות / ח.פ לחשבונית אינו תקין.',
     'Settings' => 'הגדרות',
     'Express Checkout' => 'קופה מהירה',

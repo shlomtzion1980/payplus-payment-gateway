@@ -4854,3 +4854,11 @@ msgstr "דלג על שורת קופון כפולה ומנע הפרשי עיגו�
 
 msgid "Enable if a pricing/discount or bundle plugin already applies coupon discounts to item subtotals (causing PayPlus to deduct the coupon twice) or if 0-decimal rounding causes the PayPlus amount to differ from the WooCommerce order total."
 msgstr "הפעל אם תוסף הנחות/תמחור או מארזים כבר מחיל את הנחת הקופון על מחירי הפריטים (וגורם ל-PayPlus להפחית את הקופון פעמיים) או אם עיגול ללא אגורות גורם לסכום ב-PayPlus להיות שונה מסכום ההזמנה ב-WooCommerce."
+
+#: includes/admin/class-wc-payplus-admin-settings.php
+msgid "Supported on the classic checkout only."
+msgstr "נתמך בצ׳קאאוט הקלאסי בלבד."
+
+#: includes/admin/class-wc-payplus-admin-settings.php
+msgid "The Express Checkout buttons are shown on the classic (shortcode) cart, checkout and product pages, and not on the Blocks cart or checkout."
+msgstr "כפתורי ה-Express Checkout מוצגים בעגלה, בצ׳קאאוט ובעמוד המוצר הקלאסיים (shortcode), ולא בעגלה ובצ׳קאאוט של Blocks."

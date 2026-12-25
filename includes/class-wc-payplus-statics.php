@@ -500,7 +500,7 @@ class WC_PayPlus_Statics
          * @param $method
          * @return array|WP_Error
          */
-        public static function payplusPost($payload = [], $method = "post")
+        public static function payplusPost($payload = [], $method = "post", $blocking = true)
         {
             $options = get_option('woocommerce_payplus-payment-gateway_settings');
             $testMode = boolval($options['api_test_mode'] === 'yes');
@@ -511,15 +511,16 @@ class WC_PayPlus_Statics
             $userAgent = isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : "";
             $args = array(
                 'body' => $payload,
-                'timeout' => '60',
+                'timeout' => $blocking ? '60' : '5',
                 'redirection' => '5',
                 'httpversion' => '1.0',
-                'blocking' => true,
+                'blocking' => (bool) $blocking,
                 'headers' => array(
                     'domain' => home_url(),
                     'User-Agent' => "WordPress $userAgent",
                     'Content-Type' => 'application/json',
                     'Authorization' => '{"api_key":"' . $apiKey . '","secret_key":"' . $secretKey . '"}',
+                    'X-versionpayplus' => PAYPLUS_VERSION,
                 )
             );
             if ($method == "post") {
@@ -529,6 +530,47 @@ class WC_PayPlus_Statics
             }
 
             return $response;
+        }
+
+        /**
+         * Records the plugin version on a PayPlus transaction (more_info_4), once per transaction.
+         * PayPlus does not keep more_info_4 from the payment page request, so it is set on the transaction itself.
+         *
+         * @param int    $order_id
+         * @param string $transaction_uid
+         * @return void
+         */
+        public static function sendPluginVersion($order_id, $transaction_uid)
+        {
+            $payload = wp_json_encode(array(
+                'transaction_uid' => (string) $transaction_uid,
+                'more_info_4'     => PAYPLUS_VERSION,
+            ));
+            self::payplusPost($payload, 'post', false);
+            wc_get_logger()->info(
+                'Plugin Version: ' . PAYPLUS_VERSION . ' - Order #' . (int) $order_id . ' | more_info_4 (plugin version) sent for transaction ' . $transaction_uid,
+                array('source' => 'payplus_payment_complete')
+            );
+        }
+
+        /**
+         * Adds the plugin version (more_info_4) to payment page requests that do not set it yet.
+         *
+         * @param string $url
+         * @param mixed  $payload
+         * @return mixed
+         */
+        private static function withPluginVersion($url, $payload)
+        {
+            if (!preg_match('#/PaymentPages/(generateLink|Update/)#', (string) $url)) {
+                return $payload;
+            }
+            $data = is_string($payload) ? json_decode($payload, true) : $payload;
+            if (!is_array($data) || isset($data['more_info_4'])) {
+                return $payload;
+            }
+            $data['more_info_4'] = PAYPLUS_VERSION;
+            return is_string($payload) ? wp_json_encode($data, JSON_UNESCAPED_UNICODE) : $data;
         }
 
         public static function getCardsLogos()
@@ -605,6 +647,8 @@ class WC_PayPlus_Statics
          */
         public static function payPlusRemote($url, $payload, $method = "post")
         {
+            $payload = self::withPluginVersion($url, $payload);
+
             // If initial payload is an array, convert to JSON string.
             if (is_array($payload)) {
                 $payload = wp_json_encode($payload, JSON_UNESCAPED_UNICODE);
